@@ -1,0 +1,50 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! This is an unofficial client: problems with your Proton account
+        or servers go to Proton support. Please remove IP addresses, email addresses and Wi-Fi
+        names before you post anything.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. …
+        2. …
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `git rev-parse --short HEAD` in the client's folder
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: e.g. Ubuntu 26.04, KDE Plasma 6.6, Wayland
+    validations:
+      required: true
+  - type: dropdown
+    id: demo
+    attributes:
+      label: Does it also happen in demo mode (`./run.sh --demo`)?
+      options: ["Yes", "No", "Not tried"]
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: |
+        Settings → Diagnostics → Problem report → Export. The report leaves out your account,
+        email, public IP addresses, MAC addresses and Wi-Fi names, but please read it before
+        you paste it.
+      render: text

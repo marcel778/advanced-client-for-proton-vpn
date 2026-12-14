@@ -1,0 +1,54 @@
+{
+ "{n} Minuten": {
+  "one": "{n} Minute",
+  "other": "{n} Minuten"
+ },
+ "VPN {n} Minuten pausieren": {
+  "one": "VPN {n} Minute pausieren",
+  "other": "VPN {n} Minuten pausieren"
+ },
+ "{state}, {n} Server": {
+  "one": "{state}, {n} Server",
+  "other": "{state}, {n} Server"
+ },
+ "{n} Apps": {
+  "one": "{n} App",
+  "other": "{n} Apps"
+ },
+ "{n} Adressbereiche": {
+  "one": "{n} Adressbereich",
+  "other": "{n} Adressbereiche"
+ },
+ "Alle %n Minuten zu einem anderen Server im selben Land. Kurze Unterbrechung bei jedem Wechsel.": {
+  "one": "Jede Minute zu einem anderen Server im selben Land. Kurze Unterbrechung bei jedem Wechsel.",
+  "other": "Alle %n Minuten zu einem anderen Server im selben Land. Kurze Unterbrechung bei jedem Wechsel."
+ },
+ "%n Minuten": {
+  "one": "%n Minute",
+  "other": "%n Minuten"
+ },
+ "vor %n Tagen": {
+  "one": "vor %n Tag",
+  "other": "vor %n Tagen"
+ },
+ "%n von %1 Servern haben geantwortet, %2 im Netz „%3“.": {
+  "one": "%n von %1 Servern hat geantwortet, %2 im Netz „%3“.",
+  "other": "%n von %1 Servern haben geantwortet, %2 im Netz „%3“."
+ },
+ "%n von %1 Servern haben geantwortet, %2.": {
+  "one": "%n von %1 Servern hat geantwortet, %2.",
+  "other": "%n von %1 Servern haben geantwortet, %2."
+ },
+ "%n Server · %1 ms": {
+  "one": "%n Server · %1 ms",
+  "other": "%n Server · %1 ms"
+ },
+ "%n Städte": {
+  "one": "%n Stadt",
+  "other": "%n Städte"
+ },
+ "%n Server": {
+  "one": "%n Server",
+  "other": "%n Server"
+ }
+}

@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 marcel778 and contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+singleton Theme 1.0 Theme.qml
+Icon 1.0 Icon.qml

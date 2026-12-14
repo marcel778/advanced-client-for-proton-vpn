@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Proton account, servers or billing
+    url: https://proton.me/support
+    about: This is an unofficial client. Proton support helps with everything on Proton's side.
+  - name: Security vulnerability
+    url: https://github.com/marcel778/advanced-client-for-proton-vpn/security/advisories/new
+    about: Please report security problems privately.
