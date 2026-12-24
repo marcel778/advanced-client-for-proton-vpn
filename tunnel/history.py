@@ -7,39 +7,47 @@ Connection history: one entry per VPN session, kept as JSON in
 """
 import json
 import logging
-import os
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .files import damaged_name, number, read_json, set_aside, write_private
 from .i18n import tr
-from .naming import APP_ID
+from .naming import APP_ID, xdg_dir
 
-DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / APP_ID
+DATA_DIR = xdg_dir("XDG_DATA_HOME", ".local", "share") / APP_ID
 HISTORY_FILE = DATA_DIR / "history.json"
 SPEED_FILE = DATA_DIR / "speedtests.json"
-MAX_ENTRIES = 1000
+MAX_ENTRIES = 1500         # 14 days with a new server every 15 minutes are 1344
 MAX_SPEEDTESTS = 100
-CHECKPOINT_SECONDS = 60    # how often a running session is written to disk
+MAX_TIME = 1e11            # epoch seconds: far in the future, and still a date Python can handle
+CHECKPOINT_SECONDS = 600   # how often a running session is written to disk (with all others)
 
 log = logging.getLogger(__name__)
 
 
-def _number(value, default=None):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+def _uptime() -> float:
+    """Seconds since the computer started, standby included. Unlike time.time()
+    this clock never jumps when the time of day is corrected."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def booted_at() -> float:
+    """When the computer started (epoch s). Moves only when the time of day is corrected."""
+    return time.time() - _uptime()
 
 
 def _clean_entry(e):
     """A stored entry with every field summary() relies on, or None if unusable."""
     if not isinstance(e, dict):
         return None
-    start, end = _number(e.get("start")), _number(e.get("end"))
-    if start is None or end is None or end < start:
+    start, end = number(e.get("start"), -1), number(e.get("end"), -1)
+    if not 0 <= start <= end < MAX_TIME:
         return None
     return {"start": start, "end": end,
             "server": str(e.get("server") or ""), "country": str(e.get("country") or ""),
             "countryName": str(e.get("countryName") or ""), "protocol": str(e.get("protocol") or ""),
-            "rx": int(_number(e.get("rx"), 0)), "tx": int(_number(e.get("tx"), 0))}
+            "rx": int(number(e.get("rx"), 0)), "tx": int(number(e.get("tx"), 0))}
 
 
 class History:
@@ -49,19 +57,28 @@ class History:
         self._entries = []
         self._open = None      # running session
         self._saved_at = 0.0
-        try:
-            data = json.loads(path.read_text(encoding="utf-8")) if path else []
-        except (OSError, ValueError):
-            data = []
-        if isinstance(data, list):
-            self._entries = [c for c in map(_clean_entry, data) if c is not None]
+        self.damaged = []      # where files that could not be read were kept
         self._speed_path = path.with_name(SPEED_FILE.name) if path else None
+        stored = self._load(path)
+        self._entries = [c for c in map(_clean_entry, stored) if c is not None][-MAX_ENTRIES:]
+        # the session that may go on, see resume(): here one that was running when the last run of the app ended
+        self._last = (self._entries[-1] if stored and _clean_entry(stored[-1]) is not None
+                      and stored[-1].get("running") is True else None)
+        self._speedtests = [t for t in self._load(self._speed_path)
+                            if isinstance(t, dict) and 0 <= number(t.get("time"), -1) < MAX_TIME][-MAX_SPEEDTESTS:]
+
+    def _load(self, path: Path) -> list:
+        if path is None:
+            return []
         try:
-            speed = json.loads(self._speed_path.read_text(encoding="utf-8")) if self._speed_path else []
-        except (OSError, ValueError):
-            speed = []
-        self._speedtests = [t for t in speed if isinstance(t, dict) and _number(t.get("time")) is not None] \
-            if isinstance(speed, list) else []
+            return read_json(path, list) or []
+        except ValueError as exc:
+            log.warning("Starting without older entries: %s", exc)
+            try:
+                self.damaged.append(set_aside(path))
+            except OSError as err:
+                log.warning("Could not keep the damaged file: %s", err)
+            return []
 
     # ---------- speed tests ----------
     def add_speedtest(self, result: dict):
@@ -70,10 +87,7 @@ class History:
         if self._speed_path is None:
             return
         try:
-            self._speed_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._speed_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._speedtests), encoding="utf-8")
-            tmp.replace(self._speed_path)
+            write_private(self._speed_path, json.dumps(self._speedtests))
         except OSError as exc:
             log.warning("Could not save the speed test: %s", exc)
 
@@ -84,8 +98,24 @@ class History:
     # ---------- recording ----------
     def begin(self, server: str, country: str, country_name: str, protocol: str):
         self.end()
-        self._open = {"start": time.time(), "end": None, "server": server, "country": country,
-                      "countryName": country_name, "protocol": protocol, "rx": 0, "tx": 0}
+        self._last = None
+        self._open = {"start": time.time(), "_since": _uptime(), "end": None, "server": server,
+                      "country": country, "countryName": country_name, "protocol": protocol, "rx": 0, "tx": 0}
+
+    def resume(self, server: str) -> float:
+        """The VPN is still connected to server: the app was started again, or a change of server
+        came to nothing. If this is the session recorded last, goes on with it and returns its
+        start (epoch s), else 0."""
+        last = self._last
+        if last is None or last["server"] != server:
+            return 0.0
+        age = time.time() - last["start"]
+        if not 0 <= age < _uptime():        # from before the computer was started
+            return 0.0
+        if self._entries and self._entries[-1] is last:
+            self._entries.pop()
+        self._last, self._open = None, {**last, "_since": _uptime() - age}
+        return last["start"]
 
     def traffic(self, rx: int, tx: int):
         """rx/tx: the interface's byte counters (they may not start at zero)."""
@@ -94,7 +124,7 @@ class History:
         rx, tx = int(rx), int(tx)
         o = self._open
         if "_base" not in o:
-            o["_base"], o["_carry"], o["_last"] = (rx, tx), (0, 0), (rx, tx)
+            o["_base"], o["_carry"], o["_last"] = (rx, tx), (o["rx"], o["tx"]), (rx, tx)
         # Counters that go backwards mean the interface was recreated: keep what
         # we had. Compared with the last sample, not the first one, which is
         # usually so small that a restarted counter is above it again at once.
@@ -103,68 +133,72 @@ class History:
         o["_last"] = (rx, tx)
         o["rx"] = o["_carry"][0] + rx - o["_base"][0]
         o["tx"] = o["_carry"][1] + tx - o["_base"][1]
-        if time.time() - self._saved_at > CHECKPOINT_SECONDS:
+        if _uptime() - self._saved_at > CHECKPOINT_SECONDS:
             self.save()    # so a crash or a kill does not lose the whole session
 
-    @staticmethod
-    def _finished(entry: dict, end: float) -> dict:
-        return {**{k: v for k, v in entry.items() if not k.startswith("_")}, "end": end}
+    def _finished(self) -> dict:
+        """The running session as if it ended now. The start is counted back from
+        now, because the time of day may have been corrected since."""
+        entry = {k: v for k, v in self._open.items() if not k.startswith("_")}
+        now = time.time()
+        return {**entry, "start": now - (_uptime() - self._open["_since"]), "end": now}
 
     def end(self):
         if self._open is None:
             return
-        entry, self._open = self._open, None
-        entry = self._finished(entry, time.time())
+        entry, self._open = self._finished(), None
         if entry["end"] - entry["start"] >= 2:      # else: a connection that never really ran
             self._entries.append(entry)
             self._entries = self._entries[-MAX_ENTRIES:]
+        self._last = entry
         self.save()
 
+    def close(self):
+        """The app quits. The VPN stays, so a session that is running stays open: see resume()."""
+        if self._open is not None or self._last is not None:
+            self.save()
+
     def clear(self):
-        """Forgets everything, the running session and the speed tests included."""
-        self._entries = []
-        self._open = None
-        self.save()
-        self._speedtests = []
-        if self._speed_path is not None:
-            try:
-                self._speed_path.unlink()
-            except OSError:
-                pass
+        """Forgets everything, the running session and the speed tests included.
+        Deletes the files instead of emptying them, which also works on a full
+        disk. Raises OSError; then nothing is forgotten."""
+        for path in (self._path, self._speed_path):
+            if path is not None:
+                for p in (path, damaged_name(path), path.with_suffix(".tmp")):
+                    p.unlink(missing_ok=True)
+        self._entries, self._open, self._speedtests, self._last = [], None, [], None
 
     def save(self):
         """Writes the history; a running session is included as if it ended now.
         Never raises: a full disk must not break the connection handling."""
-        self._saved_at = time.time()
+        self._saved_at = _uptime()
         if self._path is None:
             return
         entries = list(self._entries)
-        if self._open is not None and self._saved_at - self._open["start"] >= 2:
-            entries.append(self._finished(self._open, self._saved_at))
+        if self._open is not None and self._saved_at - self._open["_since"] >= 2:
+            entries.append({**self._finished(), "running": True})
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(entries), encoding="utf-8")
-            tmp.replace(self._path)
+            write_private(self._path, json.dumps(entries))
         except OSError as exc:
             log.warning("Could not save the history: %s", exc)
 
     # ---------- statistics for the UI ----------
     def summary(self, days: int = 14) -> dict:
-        now = time.time()
         entries = list(self._entries)
         if self._open is not None:
-            entries.append({**self._finished(self._open, now), "running": True})
+            entries.append({**self._finished(), "running": True})
 
         today = date.today()
         first = today - timedelta(days=days - 1)
         buckets = {first + timedelta(days=i): {"seconds": 0.0, "bytes": 0} for i in range(days)}
+        window_start, window_end = (datetime.combine(d, datetime.min.time()).timestamp()
+                                    for d in (first, today + timedelta(days=1)))
         for e in entries:
-            start, end = e["start"], e["end"] or now
+            start, end = e["start"], e["end"]
             total = max(end - start, 1)
             # split the duration over the days it covers; bytes go with the duration
-            t = start
-            while t < end:
+            t = max(start, window_start)
+            while t < min(end, window_end):
                 day = datetime.fromtimestamp(t).date()
                 next_midnight = datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp()
                 part = min(end, next_midnight) - t
@@ -183,12 +217,12 @@ class History:
             recent.append({
                 "server": e["server"], "country": e["country"], "countryName": e.get("countryName", ""),
                 "protocol": e.get("protocol", ""),
-                "start": int(e["start"] * 1000), "seconds": round((e["end"] or now) - e["start"]),
+                "start": int(e["start"] * 1000), "seconds": round(e["end"] - e["start"]),
                 "bytes": e["rx"] + e["tx"], "running": bool(e.get("running")),
             })
         countries = {}
         for e in entries:
-            countries[e["country"]] = countries.get(e["country"], 0) + ((e["end"] or now) - e["start"])
+            countries[e["country"]] = countries.get(e["country"], 0) + e["end"] - e["start"]
         top = max(countries, key=countries.get) if countries else ""
         return {
             "days": day_list,

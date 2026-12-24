@@ -30,6 +30,7 @@ DEFAULT = "en"
 LANGUAGES = {"en": "English", "de": "Deutsch", "fr": "Français", "es": "Español"}
 # Qt.locale()/QLocale names for numbers and dates
 LOCALES = {"en": "en_GB", "de": "de_DE", "fr": "fr_FR", "es": "es_ES"}
+ZERO_IS_SINGULAR = {"fr"}   # "0 serveur", but "0 servers"
 
 _language = SOURCE
 _catalog: dict = {}
@@ -77,7 +78,8 @@ def set_language(code) -> str:
 def lookup(text: str, n=None) -> str:
     value = _catalog.get(text)
     if isinstance(value, dict):
-        value = value.get("one" if n == 1 else "other") or value.get("other")
+        one = n == 1 or n == 0 and _language in ZERO_IS_SINGULAR
+        value = value.get("one" if one else "other") or value.get("other")
     return value if isinstance(value, str) and value else text
 
 

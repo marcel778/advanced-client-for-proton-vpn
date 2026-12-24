@@ -11,10 +11,16 @@ Rectangle {
     color: Theme.sea
     readonly property var account: backend.account
     readonly property bool twofa: account.phase === "twofa"
+    // the first field of the step that comes up gets the keyboard
+    readonly property Item firstField: twofa ? code : user
+    function begin() { if (enabled) firstField.forceActiveFocus() }
+    onEnabledChanged: begin()
+    onFirstFieldChanged: begin()
 
     component Field: TextField {
         id: f
         Layout.fillWidth: true
+        Accessible.name: placeholderText
         color: Theme.text
         placeholderTextColor: Theme.textFaint
         font.pixelSize: 14
@@ -50,15 +56,18 @@ Rectangle {
             Text {
                 text: login.twofa ? qsTr("Gib den Code aus deiner Authenticator-App ein.") : qsTr("Mit deinem Proton-Konto")
                 color: Theme.textMuted; font.pixelSize: 13
-                Layout.alignment: Qt.AlignHCenter
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+                Layout.fillWidth: true
                 Layout.bottomMargin: 6
             }
+
+            BlockedHint { Layout.fillWidth: true }
 
             Field {
                 id: user
                 visible: !login.twofa
                 placeholderText: qsTr("Benutzername oder E-Mail")
-                focus: !login.twofa
                 onAccepted: pass.forceActiveFocus()
                 onTextEdited: backend.account.loginError && backend.cancelLogin()
             }
@@ -73,16 +82,17 @@ Rectangle {
                 id: code
                 visible: login.twofa
                 placeholderText: "123456"
+                Accessible.name: qsTr("Bestätigungscode")
                 inputMethodHints: Qt.ImhDigitsOnly
                 maximumLength: 8
                 font.pixelSize: 20
                 font.letterSpacing: 4
                 horizontalAlignment: Text.AlignHCenter
                 onAccepted: submit()
-                onVisibleChanged: if (visible) forceActiveFocus()
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: login.account.loginError !== ""
                 text: login.account.loginError
                 color: Theme.redText
@@ -106,17 +116,27 @@ Rectangle {
                 Layout.fillWidth: true
                 kind: "ghost"
                 text: qsTr("Zurück")
-                onClicked: { code.text = ""; backend.cancelLogin() }
+                onClicked: backend.cancelLogin()
             }
             Text {
-                visible: !login.twofa
-                text: qsTr("Bist du in der offiziellen Proton-App angemeldet, wirst du hier automatisch übernommen.")
+                visible: !login.twofa || login.account.securityKey
+                text: login.twofa
+                      ? qsTr("Hast du nur einen Sicherheitsschlüssel? Den kann diese App noch nicht lesen. Geh auf „Zurück“, melde dich in der offiziellen Proton-App an, beende sie und starte dann diese App neu.")
+                      : qsTr("Schon in der offiziellen Proton-App angemeldet? Beende sie und starte diese App neu, dann übernimmt sie die Anmeldung.")
                 color: Theme.textFaint
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
                 horizontalAlignment: Text.AlignHCenter
                 Layout.fillWidth: true
                 Layout.topMargin: 4
+            }
+            AppButton {
+                kind: "ghost"
+                fontSize: 11
+                implicitHeight: 26
+                text: qsTr("Problembericht kopieren")
+                Layout.alignment: Qt.AlignHCenter
+                onClicked: backend.copyReport()
             }
         }
     }
@@ -130,7 +150,10 @@ Rectangle {
     Connections {
         target: backend
         function onAccountChanged() {
-            if (backend.account.phase === "ready") { pass.text = ""; code.text = "" }
+            const phase = backend.account.phase
+            if (phase !== "twofa") code.text = ""
+            // the sign-in worked, whatever comes after it
+            if (phase !== "login" && phase !== "twofa") { user.text = ""; pass.text = "" }
         }
     }
 }

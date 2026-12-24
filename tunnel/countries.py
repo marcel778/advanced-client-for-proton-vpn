@@ -65,6 +65,14 @@ def sort_key(name: str) -> str:
 SECURE_CORE_ENTRIES = {"CH": (47.37, 8.54), "IS": (64.15, -21.94), "SE": (59.33, 18.07)}
 
 
+PROTECTION = {"secureCore": "Secure Core", "tor": "Tor"}     # chosen for more protection: never replaced by less
+
+
+def protection(features) -> str:
+    """The key in PROTECTION for a server with these features, "" for an ordinary one."""
+    return next((key for key in PROTECTION if key in (features or [])), "")
+
+
 def entry_fields(entry: str, exit_code: str) -> dict:
     """Status fields for the Secure Core entry country, empty when there is none."""
     entry, exit_code = (entry or "").upper(), (exit_code or "").upper()

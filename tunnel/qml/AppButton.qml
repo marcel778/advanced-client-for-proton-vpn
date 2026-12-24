@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import QtQuick
-import QtQuick.Controls.Basic
+import QtQuick.Layouts
 
 // Flat button. kind: primary | secondary | danger | ghost
-Button {
+Pressable {
     id: control
     property string kind: "secondary"
     property string iconName: ""
@@ -23,38 +23,40 @@ Button {
     implicitHeight: 40
     leftPadding: 14
     rightPadding: 14
-    hoverEnabled: true
+    radius: 9
+    focusPolicy: Qt.StrongFocus     // a click also ends the editing of a text field
     font.pixelSize: fontSize
+    opacity: enabled ? 1 : 0.5
 
     background: Rectangle {
-        radius: 9
+        radius: control.radius
         color: control.down ? Qt.darker(control.hoverColor, 1.1)
              : control.hovered ? control.hoverColor : control.baseColor
-        opacity: control.enabled ? 1 : 0.5
         Behavior on color { ColorAnimation { duration: 180 } }
     }
 
-    contentItem: Row {
+    contentItem: RowLayout {
         spacing: 8
-        anchors.centerIn: parent
         Icon {
             visible: control.iconName !== "" && !control.busy
             name: control.iconName
             color: control.fgColor
             size: 16
-            anchors.verticalCenter: parent.verticalCenter
         }
         BusyDot {
             visible: control.busy
             dotColor: control.fgColor
-            anchors.verticalCenter: parent.verticalCenter
         }
         Text {
+            textFormat: Text.PlainText
             text: control.text
             color: control.fgColor
             font: control.font
             visible: text !== ""
-            anchors.verticalCenter: parent.verticalCenter
+            fontSizeMode: Text.HorizontalFit       // a long text gets smaller before it is cut
+            minimumPixelSize: 10
+            elide: Text.ElideRight
+            Layout.fillWidth: true
         }
     }
 }

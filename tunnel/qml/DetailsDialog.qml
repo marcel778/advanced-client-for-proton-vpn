@@ -11,7 +11,7 @@ Popup {
     modal: true
     focus: true
     padding: 22
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: Theme.closePolicy
     width: Math.min(parent.width - 80, 600)
     anchors.centerIn: parent
 
@@ -56,22 +56,13 @@ Popup {
         spacing: 1
         Layout.fillWidth: true
         Layout.preferredWidth: 1
+        Layout.alignment: Qt.AlignTop
         Text { text: fact.label; color: Theme.textMuted; font.pixelSize: 11 }
-        Row {
-            spacing: 5
-            Text { text: fact.value || "–"; color: Theme.text; font.pixelSize: 13; font.features: { "tnum": 1 } }
-            Icon {
-                visible: fact.copyable && fact.value !== ""
-                name: "edit-copy"; size: 13
-                color: factCopy.containsMouse ? Theme.text : Theme.textFaint
-                anchors.verticalCenter: parent.verticalCenter
-                MouseArea {
-                    id: factCopy
-                    anchors.fill: parent; anchors.margins: -4
-                    hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: { backend.copyText(fact.value); backend.showMessage(qsTr("%1 kopiert.").arg(fact.label)) }
-                }
-            }
+        CopyValue {
+            value: fact.value
+            label: fact.label
+            copyable: fact.copyable
+            onCopied: backend.showMessage(qsTr("%1 kopiert.").arg(fact.label))
         }
     }
 
@@ -83,10 +74,11 @@ Popup {
             spacing: 10
             CodeBadge { code: dlg.st.countryCode || ""; active: true }
             Text {
+                textFormat: Text.PlainText
                 text: [dlg.st.countryName, dlg.st.city, dlg.st.server].filter(x => x).join(" · ")
                 color: Theme.text; font.pixelSize: 17; elide: Text.ElideRight; Layout.fillWidth: true
             }
-            AppButton { kind: "ghost"; iconName: "window-close"; implicitHeight: 30; leftPadding: 6; rightPadding: 6; onClicked: dlg.close() }
+            AppButton { kind: "ghost"; iconName: "window-close"; Accessible.name: qsTr("Schließen"); implicitHeight: 30; leftPadding: 6; rightPadding: 6; onClicked: dlg.close() }
         }
 
         GridLayout {
@@ -96,11 +88,16 @@ Popup {
             rowSpacing: 12
             Fact { label: qsTr("Protokoll"); value: dlg.st.protocol || "" }
             Fact { label: qsTr("Server-Port"); value: dlg.details.ports || "" }
-            Fact { label: qsTr("Eintritts-IP"); value: dlg.details.entryIp || ""; copyable: true }
-            Fact { label: qsTr("Austritts-IP"); value: dlg.st.ip || ""; copyable: true }
+            Fact { label: qsTr("Eingangs-IP"); value: dlg.details.entryIp || ""; copyable: true }
+            Fact {
+                readonly property bool tor: (dlg.st.features || []).indexOf("tor") >= 0
+                label: dlg.st.ipFromServer ? qsTr("IP laut Server") : qsTr("Ausgangs-IP")
+                value: tor ? qsTr("Tor-Ausgang, wechselt") : dlg.st.ip || ""
+                copyable: !tor
+            }
             Fact { label: qsTr("Verbunden seit"); value: dlg.st.since ? Theme.formatDuration(dlg.now - dlg.st.since) : "" }
             Fact { label: qsTr("Auslastung"); value: dlg.st.load >= 0 ? dlg.st.load + " %" : "" }
-            Fact { label: qsTr("Eintritt über"); value: dlg.st.entryCode ? "Secure Core " + dlg.st.entryCode : qsTr("direkt") }
+            Fact { label: qsTr("Eingang über"); value: dlg.st.entryCode ? "Secure Core " + dlg.st.entryCode : qsTr("direkt") }
             Fact { label: qsTr("Weitergeleiteter Port"); value: dlg.st.forwardedPort ? String(dlg.st.forwardedPort) : ""; copyable: true }
         }
 
@@ -188,7 +185,7 @@ Popup {
             }
             AppButton {
                 kind: "secondary"; iconName: "speedometer"; text: qsTr("Geschwindigkeit testen"); implicitHeight: 32
-                onClicked: { dlg.close(); settings.openPage("speed"); backend.runSpeedTest() }
+                onClicked: { dlg.close(); win.openSettings("speed"); backend.runSpeedTest() }
             }
         }
     }

@@ -12,12 +12,14 @@ asyncio loop instead of GLib:
 * While the network is down nothing is attempted; as soon as it comes back
   (Wi-Fi to cable, wake from suspend), the next attempt starts right away.
 * A connection that fails on the very first try is not retried: the user
-  sees the error and decides.
-* Anything the user does (connect elsewhere, disconnect) stops the retries.
+  sees the error and decides. Only what the app started by itself is retried
+  from the first failure on (keep_trying).
+* Anything the user does (connect elsewhere, disconnect, switch the automatic
+  reconnection off) stops the retries.
 * A connection that keeps dropping right after it came up (three times within
   FLAP_SECONDS of being up) is given up: retrying would only repeat it. Seen
   with OpenVPN and Protun when NetworkManager tears the tunnel down with
-  Proton's temporary kill switch.
+  Proton's temporary kill switch. Losses of the network itself do not count.
 
 All public methods are thread-safe.
 """
@@ -27,23 +29,36 @@ import random
 import time
 from typing import Awaitable, Callable, Optional
 
+from .nm import BLOCK_CARDS, TUNNEL_CARD
+
 log = logging.getLogger(__name__)
 
 NETWORK_POLL_SECONDS = 5.0
+COMMAND_SECONDS = 5.0
 MAX_DELAY_SECONDS = 120.0
 FLAP_SECONDS = 30.0      # a drop this soon after "connected" counts as flapping
 MAX_FLAPS = 3            # ... and this many in a row stop the retries
+OWN_CARDS = (*BLOCK_CARDS, TUNNEL_CARD)
 
 
 async def network_is_up() -> bool:
-    """Same check as Proton's app: is there any route to the internet?"""
+    """Is there a way to the internet that is not Proton's own? Its block and a dead
+    tunnel have routes too, so "ip route get" finds one without any network."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "ip", "route", "get", "192.0.2.1",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        return await proc.wait() == 0
+            "ip", "route", "show", "default",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError:
         return True  # cannot tell: don't block reconnection
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), COMMAND_SECONDS)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return True
+    words = out.decode("utf-8", "replace").split()
+    cards = [card for word, card in zip(words, words[1:]) if word == "dev"]
+    return proc.returncode != 0 or any(not card.startswith(OWN_CARDS) for card in cards)
 
 
 class Reconnector:
@@ -91,9 +106,6 @@ class Reconnector:
     def start(self):
         self._call(self._start)
 
-    def stop(self):
-        self._call(self._stop)
-
     async def aclose(self):
         """Stops everything and waits for the network poller to finish (loop thread)."""
         task = self._poll_task
@@ -108,13 +120,23 @@ class Reconnector:
         """The VPN is connected."""
         self._call(self._on_up)
 
-    def connection_lost(self, retry: bool = True):
-        """The VPN went into an error state. retry=False for errors a retry cannot fix."""
-        self._call(self._on_lost, retry)
+    def connection_lost(self, retry: bool = True, wait: Optional[float] = None):
+        """The VPN went into an error state. retry=False for errors a retry cannot fix.
+        wait: the connection may recover by itself, so the next attempt has so many seconds time."""
+        self._call(self._on_lost, retry, wait)
+
+    def restore(self):
+        """Brings back a connection that was lost before this app was started."""
+        self._call(self._restore)
 
     def user_action(self):
         """The user connected somewhere else or disconnected: forget the old connection."""
         self._call(self._forget)
+
+    def keep_trying(self):
+        """The connection just asked for came from the app itself and nobody is
+        watching: its first failure is retried like a drop."""
+        self._call(self._arm)
 
     def retry_now(self):
         self._call(self._retry_now)
@@ -122,6 +144,11 @@ class Reconnector:
     @property
     def is_waiting(self) -> bool:
         return self._waiting
+
+    @property
+    def attempts(self) -> int:
+        """Attempts since the drop, or since the network came back."""
+        return self._attempts
 
     # ---------- implementation (loop thread) ----------
     def _call(self, fn, *args):
@@ -145,7 +172,8 @@ class Reconnector:
             self._poll_task = None
 
     def _on_up(self):
-        self._up_at = time.monotonic()
+        if self._up_at is None:      # the server repeats its status now and then
+            self._up_at = time.monotonic()
         restored = self._waiting
         if restored:
             log.info("Reconnected after %d attempt(s)", self._attempts)
@@ -153,9 +181,13 @@ class Reconnector:
         if restored and self._on_restored:
             self._on_restored()
 
-    def _on_lost(self, retry: bool):
+    def _on_lost(self, retry: bool, wait: Optional[float] = None):
+        if wait is not None:
+            self._armed = True
+            self._up_at = None               # no drop: the server only wants something new
         if not (retry and self._armed and self._is_enabled()):
             self._reset(False)
+            self._up_at = None
             return
         if self._up_at is not None:      # first report of this drop
             soon = time.monotonic() - self._up_at < FLAP_SECONDS
@@ -167,11 +199,19 @@ class Reconnector:
                 if self._on_given_up:
                     self._on_given_up()
                 return
+            self._loop.create_task(self._has_network())      # the next attempt may already find it back
         first_drop = not self._waiting
         self._waiting = True
-        self._schedule()
+        self._schedule(wait)
         if first_drop and self._on_dropped:
             self._on_dropped()
+
+    def _arm(self):
+        self._armed = True
+
+    def _restore(self):
+        self._arm()
+        self._on_lost(True)
 
     def _forget(self):
         self._reset(False)
@@ -194,7 +234,6 @@ class Reconnector:
     def _cancel_timer(self):
         if self._timer is not None:
             self._timer.cancel()
-            self._timer = None
 
     def _schedule(self, delay: Optional[float] = None):
         self._cancel_timer()
@@ -206,15 +245,19 @@ class Reconnector:
         log.info("Reconnection attempt #%d in %.1f s", self._attempts + 1, delay)
 
     def _fire(self):
-        self._timer = None
-        if not self._waiting:
-            return
-        self._loop.create_task(self._run_attempt())
+        was_down = not self._network_up
+        self._network_up = True      # the attempt asks for itself; the poller must not start a second one over it
+        self._loop.create_task(self._run_attempt(self._epoch, was_down))
 
-    async def _run_attempt(self):
-        epoch = self._epoch
-        network_up = await self._check_network()
-        if epoch != self._epoch or not self._waiting:
+    async def _has_network(self) -> bool:
+        up = await self._check_network()
+        if not up:
+            self._flaps = 0      # without a network every tunnel drops: that says nothing about this one
+        return up
+
+    async def _run_attempt(self, epoch, was_down):
+        network_up = await self._has_network()
+        if epoch != self._epoch:
             # The user disconnected or connected elsewhere while the network
             # was being checked: this attempt is no longer wanted.
             return
@@ -224,6 +267,8 @@ class Reconnector:
             self._attempts += 1
             self._schedule()
             return
+        if was_down:
+            self._attempts = 0       # those without a network say nothing about the server
         self._attempts += 1
         # reconnectAt is left as is: the service switches to "connecting" next,
         # and a failed attempt schedules (and publishes) the following one.
@@ -232,12 +277,17 @@ class Reconnector:
             await self._attempt_fn()
         except Exception:  # pylint: disable=broad-except
             log.exception("Reconnection attempt failed")
-            if self._waiting and epoch == self._epoch:
+            if epoch == self._epoch:
                 self._schedule()
 
     async def _poll_network(self):
         while True:
             await asyncio.sleep(NETWORK_POLL_SECONDS)
+            if self._waiting and not self._is_enabled():
+                self._reset(False)      # switched off while retrying; an attempt under way may still get through
+            if not self._waiting:       # each attempt asks for itself first
+                self._network_up = True
+                continue
             up = await self._check_network()
             came_back = up and not self._network_up
             self._network_up = up

@@ -26,7 +26,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: Output of `git rev-parse --short HEAD` in the client's folder
+      description: Settings → Diagnostics shows it as “App version”
   - type: input
     id: system
     attributes:
@@ -44,7 +44,8 @@ body:
     attributes:
       label: Problem report
       description: |
-        Settings → Diagnostics → Problem report → Export. The report leaves out your account,
-        email, public IP addresses, MAC addresses and Wi-Fi names, but please read it before
-        you paste it.
+        Settings → Diagnostics → Problem report → Export. If the app does not start or you
+        cannot sign in, use "Copy problem report" on that page. The report leaves out your
+        account, email, public IP addresses, MAC addresses and Wi-Fi names, but please read it
+        before you paste it.
       render: text

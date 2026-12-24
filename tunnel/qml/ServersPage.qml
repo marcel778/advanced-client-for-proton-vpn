@@ -11,16 +11,18 @@ SettingsPage {
     readonly property var app: backend.appConfig
     readonly property var lat: backend.latency
     readonly property bool canMeasure: backend.status.state === "disconnected" && !backend.status.pausedUntil
-    readonly property var ranked: Object.keys(lat.countries || {})
-        .map(code => ({ code: code, ms: lat.countries[code],
-                        name: (backend.countries.find(c => c.code === code) || { name: code }).name }))
-        .sort((a, b) => a.ms - b.ms)
+    readonly property var countries: backend.countries      // kept: each access to backend converts the whole list
+    readonly property var ranked: {
+        const ms = lat.countries || {}, names = {}
+        for (const country of countries) names[country.code] = country.name
+        return Object.keys(ms).map(code => ({ code: code, ms: ms[code], name: names[code] || code }))
+                              .sort((a, b) => a.ms - b.ms)
+    }
     property bool showAll: false
 
     // "5 min ago" moves on by itself
     property real now: Date.now()
-    Timer { interval: 60000; repeat: true; running: page.visible; onTriggered: page.now = Date.now() }
-    onVisibleChanged: if (visible) now = Date.now()
+    Timer { interval: 60000; repeat: true; triggeredOnStart: true; running: page.visible && backend.windowShown; onTriggered: page.now = Date.now() }
 
     function age(ms) {
         const min = Math.round((page.now - ms) / 60000)
@@ -31,7 +33,7 @@ SettingsPage {
     SettingRow {
         title: qsTr("„Schnellster Server“ wählt nach")
         hint: page.app.fastestBy === "latency"
-              ? qsTr("Deinem gemessenen Ping plus der Auslastung. Ohne frische Messung nimmt die App Protons Wertung.")
+              ? qsTr("Deinem gemessenen Ping plus der Auslastung. Ohne frische Messung aus diesem Netz und bei Filtern, Profilen und Secure Core gilt Protons Wertung.")
               : qsTr("Protons Wertung aus Auslastung und Entfernung. Für Secure Core gilt immer sie.")
         Choice { label: "Proton"; selected: page.app.fastestBy !== "latency"; onPicked: backend.setAppConfig("fastestBy", "proton") }
         Choice { label: "Ping"; selected: page.app.fastestBy === "latency"; onPicked: backend.setAppConfig("fastestBy", "latency") }
@@ -52,7 +54,7 @@ SettingsPage {
                                                  .arg(page.lat.measured).arg(page.age(page.lat.time)).arg(page.lat.network)
                                            : qsTr("%n von %1 Servern haben geantwortet, %2.", "", page.lat.answered)
                                                  .arg(page.lat.measured).arg(page.age(page.lat.time)))
-                                          + (page.lat.fresh ? "" : " " + qsTr("Veraltet, bitte neu messen."))
+                                          + (page.lat.fresh ? "" : " " + (page.lat.elsewhere ? qsTr("Im jetzigen Netz zählt das nicht.") : qsTr("Veraltet, bitte neu messen.")))
                     : qsTr("Pingt je Land die drei am wenigsten ausgelasteten Server an. Dauert etwa 20 Sekunden.")
             }
         }
@@ -79,9 +81,9 @@ SettingsPage {
     }
     Warn {
         visible: !page.canMeasure && !page.lat.running
-        text: qsTr("Messen geht nur ohne VPN-Verbindung: sonst liefe jeder Ping durch den Tunnel und alle Server wären gleich weit weg.")
+        text: qsTr("Messen geht nur ohne VPN-Verbindung: Sonst liefe jeder Ping durch den Tunnel und alle Server wären gleich weit weg.")
     }
-    Text { visible: (page.lat.error || "") !== ""; text: page.lat.error || ""; color: Theme.redText; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+    Note { visible: text !== ""; text: page.lat.error || ""; color: Theme.redText }
 
     GridLayout {
         visible: page.ranked.length > 0
@@ -106,7 +108,7 @@ SettingsPage {
                     spacing: 8
                     Text { text: (lrow.index + 1) + "."; color: Theme.textFaint; font.pixelSize: 11; Layout.preferredWidth: 20 }
                     CodeBadge { code: lrow.modelData.code }
-                    Text { text: lrow.modelData.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
+                    Text { textFormat: Text.PlainText; text: lrow.modelData.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
                     Text {
                         text: Math.round(lrow.modelData.ms) + " ms"
                         color: lrow.modelData.ms < 40 ? Theme.greenText : lrow.modelData.ms < 120 ? Theme.text : Theme.amberText

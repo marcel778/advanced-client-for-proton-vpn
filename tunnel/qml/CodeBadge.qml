@@ -13,6 +13,7 @@ Rectangle {
     color: active ? "#2a5a4a" : Theme.accentSoft
     Text {
         anchors.centerIn: parent
+        textFormat: Text.PlainText
         text: parent.code
         color: parent.active ? "#E1F5EE" : Theme.accentText
         font.pixelSize: 11

@@ -15,10 +15,6 @@
   "one": "{n} App",
   "other": "{n} Apps"
  },
- "{n} Adressbereiche": {
-  "one": "{n} Adressbereich",
-  "other": "{n} Adressbereiche"
- },
  "Alle %n Minuten zu einem anderen Server im selben Land. Kurze Unterbrechung bei jedem Wechsel.": {
   "one": "Jede Minute zu einem anderen Server im selben Land. Kurze Unterbrechung bei jedem Wechsel.",
   "other": "Alle %n Minuten zu einem anderen Server im selben Land. Kurze Unterbrechung bei jedem Wechsel."

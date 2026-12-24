@@ -11,15 +11,16 @@ Popup {
     modal: true
     focus: true
     padding: 22
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: Theme.closePolicy
     width: Math.min(parent.width - 80, 520)
     anchors.centerIn: parent
 
     property var list: ({})
     property var entries: []
     readonly property bool isNew: !list.id
+    readonly property bool canSave: nameField.text.trim() !== "" && (entries.length > 0 || serverField.text.trim() !== "")
     readonly property var icons: ["view-list-details", "bookmarks", "go-home", "applications-games", "folder-download", "media-playback-start", "security-high", "applications-internet"]
-    readonly property var countryChoices: backend.countries.filter(c => !c.locked && entries.indexOf(c.code) < 0)
+    readonly property var countryChoices: backend.countries.filter(c => (!c.locked || c.maintenance) && entries.indexOf(c.code) < 0)
                                                            .map(c => ({ label: c.name, value: c.code }))
 
     function edit(item) {
@@ -31,13 +32,23 @@ Popup {
         open()
         nameField.forceActiveFocus()
     }
-    function add(entry) {
-        entry = entry.trim().toUpperCase()
-        if (entry && entries.indexOf(entry) < 0) entries = entries.concat([entry])
+    function add(entry) { if (entries.indexOf(entry) < 0) entries = entries.concat([entry]) }
+    // Takes the server from the text field into the list; false if there is no such server.
+    function addTyped() {
+        const name = serverField.text.trim().toUpperCase()
+        if (!name) return true
+        if (name.indexOf("#") < 0) serverError.text = qsTr("Ein Servername enthält ein #, z. B. CH#4. Länder wählst du links.")
+        else if (!backend.serverExists(name)) serverError.text = qsTr("Server %1 gibt es nicht oder er ist in deinem Tarif nicht verfügbar.").arg(name)
+        else {
+            add(name)
+            serverField.text = ""
+            return true
+        }
+        return false
     }
     function remove(entry) { entries = entries.filter(e => e !== entry) }
-    function countryName(code) { return (backend.countries.find(c => c.code === code) || { name: code }).name }
     function save() {
+        if (!canSave || !addTyped()) return
         backend.saveServerList({ id: list.id, name: nameField.text, icon: list.icon, entries: entries })
         close()
     }
@@ -56,7 +67,7 @@ Popup {
             id: nameField
             Layout.fillWidth: true
             placeholderText: qsTr("Name, z. B. Nahe und schnell")
-            onAccepted: if (dlg.entries.length) dlg.save()
+            onAccepted: dlg.save()
         }
 
         Flow {
@@ -64,17 +75,19 @@ Popup {
             spacing: 6
             Repeater {
                 model: dlg.icons
-                delegate: Rectangle {
+                delegate: Pressable {
+                    id: iconChoice
                     required property string modelData
-                    width: 34; height: 34; radius: 8
-                    color: dlg.list.icon === modelData ? Theme.accent : iconArea.containsMouse ? Theme.fieldHover : Theme.field
-                    Icon { anchors.centerIn: parent; name: parent.modelData; size: 18; color: dlg.list.icon === parent.modelData ? "#fff" : Theme.textMuted }
-                    MouseArea {
-                        id: iconArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: { const l = Object.assign({}, dlg.list); l.icon = parent.modelData; dlg.list = l }
-                    }
+                    required property int index
+                    readonly property bool selected: dlg.list.icon === modelData
+                    width: 34; height: 34
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.name: qsTr("Symbol %1").arg(index + 1)
+                    Accessible.checkable: true
+                    Accessible.checked: selected
+                    background: Rectangle { radius: iconChoice.radius; color: iconChoice.selected ? Theme.accent : iconChoice.hovered ? Theme.fieldHover : Theme.field }
+                    Icon { anchors.centerIn: parent; name: iconChoice.modelData; size: 18; color: iconChoice.selected ? "#fff" : Theme.textMuted }
+                    onClicked: dlg.list = Object.assign({}, dlg.list, { icon: modelData })
                 }
             }
         }
@@ -84,35 +97,51 @@ Popup {
             visible: dlg.entries.length === 0
             text: qsTr("Noch leer. Füge Länder hinzu, die App nimmt dann deren besten Server. Einzelne Server wie CH#4 gehen auch.")
         }
-        Flow {
+        // long lists scroll, so the buttons below stay in the window
+        Flickable {
+            id: entryView
             visible: dlg.entries.length > 0
             Layout.fillWidth: true
-            spacing: 6
-            Repeater {
-                model: dlg.entries
-                delegate: Rectangle {
-                    id: chip
-                    required property string modelData
-                    readonly property bool isServer: modelData.indexOf("#") >= 0
-                    height: 30
-                    width: chipRow.implicitWidth + 16
-                    radius: 15
-                    color: Theme.field
-                    Row {
-                        id: chipRow
-                        anchors.centerIn: parent
-                        spacing: 6
-                        CodeBadge { visible: !chip.isServer; code: chip.modelData; anchors.verticalCenter: parent.verticalCenter }
-                        Icon { visible: chip.isServer; name: "computer"; size: 14; color: Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
-                        Text {
-                            text: chip.isServer ? chip.modelData : dlg.countryName(chip.modelData)
-                            color: Theme.text; font.pixelSize: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            text: "×"; color: xArea.containsMouse ? Theme.text : Theme.textFaint; font.pixelSize: 15
-                            anchors.verticalCenter: parent.verticalCenter
-                            MouseArea { id: xArea; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; onClicked: dlg.remove(chip.modelData) }
+            Layout.preferredHeight: Math.min(contentHeight, 200)
+            contentHeight: entryFlow.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            readonly property Item focusItem: Window.activeFocusItem
+            onFocusItemChanged: Theme.reveal(entryView, focusItem)
+            Flow {
+                id: entryFlow
+                width: entryView.width - 10
+                spacing: 6
+                Repeater {
+                    model: dlg.entries
+                    delegate: Rectangle {
+                        id: chip
+                        required property string modelData
+                        readonly property bool isServer: modelData.indexOf("#") >= 0
+                        height: 30
+                        width: chipRow.implicitWidth + 16
+                        radius: 15
+                        color: Theme.field
+                        Row {
+                            id: chipRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            CodeBadge { visible: !chip.isServer; code: chip.modelData; anchors.verticalCenter: parent.verticalCenter }
+                            Icon { visible: chip.isServer; name: "computer"; size: 14; color: Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
+                            Text {
+                                id: entryName
+                                textFormat: Text.PlainText
+                                text: chip.isServer ? chip.modelData : backend.countryName(chip.modelData)
+                                color: Theme.text; font.pixelSize: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            IconButton {
+                                iconName: "window-close"; size: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                                Accessible.name: qsTr("%1 entfernen").arg(entryName.text)
+                                onClicked: dlg.remove(chip.modelData)
+                            }
                         }
                     }
                 }
@@ -127,29 +156,31 @@ Popup {
                 Layout.fillWidth: true
                 model: dlg.countryChoices
                 displayText: qsTr("Land hinzufügen …")
-                onActivated: { dlg.add(currentValue); currentIndex = -1 }
+                Accessible.name: displayText
+                onActivated: index => {      // -1 for Enter in the open list with nothing chosen yet
+                    if (index < 0) return
+                    dlg.add(currentValue)
+                    currentIndex = -1
+                }
+                // while the list is closed each press would add the next country
+                Keys.onDownPressed: event => { if (popup.visible) event.accepted = false; else popup.open() }
+                Keys.onUpPressed: event => event.accepted = !popup.visible
             }
             TextBox {
                 id: serverField
-                Layout.preferredWidth: 130
+                Layout.preferredWidth: 155
                 placeholderText: qsTr("Server, z. B. CH#4")
-                onAccepted: addServer.clicked()
+                onAccepted: dlg.addTyped()
                 onTextChanged: serverError.text = ""
             }
             AppButton {
-                id: addServer
                 kind: "secondary"; iconName: "list-add"; implicitHeight: 34; leftPadding: 9; rightPadding: 9
+                Accessible.name: qsTr("Hinzufügen")
                 enabled: serverField.text.trim() !== ""
-                onClicked: {
-                    const name = serverField.text.trim().toUpperCase()
-                    if (name.indexOf("#") < 0) { serverError.text = qsTr("Ein Servername enthält ein #, z. B. CH#4. Länder wählst du links."); return }
-                    if (!backend.serverExists(name)) { serverError.text = qsTr("Server %1 gibt es nicht oder er ist in deinem Tarif nicht verfügbar.").arg(name); return }
-                    dlg.add(name)
-                    serverField.text = ""
-                }
+                onClicked: dlg.addTyped()
             }
         }
-        Text { id: serverError; visible: text !== ""; color: Theme.redText; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+        Note { id: serverError; visible: text !== ""; color: Theme.redText }
 
         RowLayout {
             Layout.fillWidth: true
@@ -164,7 +195,7 @@ Popup {
             AppButton { kind: "ghost"; text: qsTr("Abbrechen"); implicitHeight: 36; onClicked: dlg.close() }
             AppButton {
                 kind: "primary"; text: qsTr("Speichern"); implicitHeight: 36
-                enabled: dlg.entries.length > 0 && nameField.text.trim() !== ""
+                enabled: dlg.canSave
                 onClicked: dlg.save()
             }
         }

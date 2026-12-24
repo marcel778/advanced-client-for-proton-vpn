@@ -4,4 +4,6 @@
 import QtQuick
 import QtQuick.Layouts
 
-Text { color: Theme.textMuted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+// Plain text here and wherever a name is shown: markup in the name of a network
+// (its operator's choice) would load pictures from the internet.
+Text { textFormat: Text.PlainText; color: Theme.textMuted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }

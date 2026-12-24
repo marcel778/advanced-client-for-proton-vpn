@@ -4,4 +4,4 @@
 import QtQuick
 import QtQuick.Layouts
 
-Text { color: Theme.text; font.pixelSize: 15; Layout.topMargin: 4 }
+Text { textFormat: Text.PlainText; color: Theme.text; font.pixelSize: 15; Layout.topMargin: 4 }

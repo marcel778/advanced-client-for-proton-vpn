@@ -28,17 +28,24 @@ Rectangle {
     readonly property var favorites: backend.favorites
     readonly property var status: backend.status
     readonly property var openCountry: openCode ? countries.find(c => c.code === openCode) || null : null
+    // choosing the server or country in use again would only cut the connection
+    readonly property bool busyOrUp: up || status.state === "connecting"
+    // the marked row says how the connection is, in the colours of the status card
+    readonly property bool up: status.state === "connected"
+    readonly property bool failed: status.state === "error" && !(status.reconnectAt > 0)
+    readonly property color activeColor: up ? Theme.greenBg : failed ? Theme.redBg : Theme.amberBg
+    readonly property color activeText: up ? Theme.greenText : failed ? Theme.redText : Theme.amberText
 
-    // A click on a country opens its server page at once, so the second click
-    // of a double click would land on whatever lies there now (a server row,
-    // the back button). For the length of a double click the sidebar ignores
-    // clicks; see clickBlocker at the end.
-    property bool justOpened: false
-    Timer { id: justOpenedTimer; interval: Application.styleHints.mouseDoubleClickInterval; onTriggered: side.justOpened = false }
+    // the countries of the tab, and those of them with a server for the filters
+    readonly property var listed: tab === 1 ? withCodes(favorites) : tab === 2 ? withCodes(backend.appConfig.recents || []) : countries
+    readonly property var fitting: filtering ? listed.filter(usable) : listed
+    // the name of what the big button looks for, and whether there is one at all
+    readonly property string fastestText: filtering ? qsTr("Schnellsten %1-Server").arg(filterLabel) : ""
+    readonly property bool canConnect: !filtering || countries.some(usable)
 
     // The lists show ListModels that are updated in place (Theme.syncModel), so
     // new server loads don't reset them and throw the user back to the top.
-    readonly property var filteredCountries: filtered()
+    readonly property var filteredCountries: found()
     // depends on the countries too, so loads refresh with the server list
     readonly property var openServers: { countries; return side && side.serverList ? side.serverList(openCode) : [] }
     onFilteredCountriesChanged: Theme.syncModel(countryModel, filteredCountries, "code")
@@ -50,35 +57,46 @@ Rectangle {
     ListModel { id: countryModel }
     ListModel { id: serverModel }
 
-    function filtered() {
-        const q = search.text.trim().toLowerCase()
-        let list = countries
-        if (tab === 1) list = favorites.map(code => countries.find(c => c.code === code)).filter(c => c)
-        if (tab === 2) list = (backend.appConfig.recents || []).map(code => countries.find(c => c.code === code)).filter(c => c)
-        if (feature) list = list.filter(c => c[feature])
-        if (secureCore) list = list.filter(c => c.secureCore)
-        if (q) list = list.filter(c => c.name.toLowerCase().includes(q) || c.code.toLowerCase() === q)
-        return list
+    function usable(country) { return Theme.usable(country, feature, secureCore) }
+    function withCodes(codes) { return codes.map(code => countries.find(c => c.code === code)).filter(c => c) }
+
+    // "osterreich" finds Österreich and "grossbritannien" Großbritannien: in capitals, ß is SS
+    function fold(text) { return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase() }
+    function found() {
+        const q = fold(search.text.trim())
+        return q ? fitting.filter(c => fold(c.name).includes(q) || c.code === q) : fitting
     }
 
     function serverList(code) {
-        let list = code ? backend.servers(code) : []
+        let list = code ? JSON.parse(backend.servers(code)) : []
         if (feature) list = list.filter(s => s[feature])
         if (secureCore) list = list.filter(s => s.secureCore)
         return list
     }
 
-    // connect to a country, honouring the feature filter
+    // Connects to a country, or to the fastest server anywhere (""). With a filter on, only to
+    // a server that fits it: the big buttons and the map come through here too.
     function connectTo(code) {
         if (filtering) backend.connectBest(code, feature, secureCore)
-        else backend.connectCountry(code)
+        else if (code) backend.connectCountry(code)
+        else backend.quickConnect()
+    }
+
+    // Between the country list and a country's server page. The keyboard goes along.
+    function openPage(code, byKeyboard) {
+        openCode = code
+        if (byKeyboard) (usable(openCountry) ? fastestButton : backButton).forceActiveFocus(Qt.TabFocusReason)
+    }
+    function closePage(byKeyboard) {
+        openCode = ""
+        if (byKeyboard) list.enter()
     }
 
     function profileText(p) {
         const parts = []
         if (p.country) {
             const c = countries.find(x => x.code === p.country)
-            parts.push(c ? c.name : p.country)
+            parts.push(c ? c.name : backend.countryName(p.country))
         } else {
             parts.push(qsTr("Schnellstes Land"))
         }
@@ -88,9 +106,19 @@ Rectangle {
         if (p.netShield >= 0 && p.netShield !== undefined) parts.push([qsTr("NetShield aus"), qsTr("NetShield: Malware"), qsTr("NetShield: alles")][p.netShield])
         if (p.protocol) {
             const proto = (backend.settings.protocols || []).find(x => x.value === p.protocol)
-            parts.push(proto ? proto.label : p.protocol)
+            parts.push(proto ? proto.label : backend.protocolName(p.protocol))
         }
         return parts.join(" · ")
+    }
+
+    // in the middle of a list that has no rows
+    component EmptyNote: Text {
+        anchors.centerIn: parent
+        width: parent.width - 30
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        color: Theme.textMuted
+        font.pixelSize: 12
     }
 
     Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
@@ -111,8 +139,11 @@ Rectangle {
             TextField {
                 id: search
                 visible: side.tab !== 3
+                enabled: visible        // else text typed on another page would go into it
                 Layout.fillWidth: true
                 placeholderText: qsTr("Land suchen")
+                Accessible.name: placeholderText
+                Keys.onDownPressed: list.enter()
                 placeholderTextColor: Theme.textFaint
                 color: Theme.text
                 leftPadding: 34
@@ -137,15 +168,18 @@ Rectangle {
                     spacing: 3
                     Repeater {
                         model: [qsTr("Länder"), qsTr("Favoriten"), qsTr("Zuletzt"), qsTr("Profile")]
-                        delegate: Rectangle {
+                        delegate: PageTab {
+                            id: tabButton
                             required property string modelData
                             required property int index
+                            selected: side.tab === index
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             radius: 6
-                            color: side.tab === index ? "#3a3a4a" : tabArea.containsMouse ? Theme.fieldHover : "transparent"
-                            Text { anchors.centerIn: parent; text: parent.modelData; color: side.tab === parent.index ? "#ffffff" : Theme.textMuted; font.pixelSize: 12 }
-                            MouseArea { id: tabArea; anchors.fill: parent; hoverEnabled: true; onClicked: side.tab = parent.index }
+                            text: modelData
+                            background: Rectangle { radius: tabButton.radius; color: tabButton.selected ? "#3a3a4a" : tabButton.hovered ? Theme.fieldHover : "transparent" }
+                            Text { anchors.centerIn: parent; text: tabButton.text; color: tabButton.selected ? "#ffffff" : Theme.textMuted; font.pixelSize: 12 }
+                            onClicked: side.tab = index
                         }
                     }
                 }
@@ -156,31 +190,34 @@ Rectangle {
                 visible: side.tab !== 3
                 Layout.fillWidth: true
                 spacing: 5
-                component FilterChip: Rectangle {
+                component FilterChip: Pressable {
                     id: fchip
-                    property string label
                     property string iconName: ""
                     property bool selected
-                    signal picked()
                     implicitWidth: fRow.implicitWidth + 16
                     implicitHeight: 26
                     radius: 13
-                    color: selected ? Theme.accentSoft : fArea.containsMouse ? Theme.fieldHover : "transparent"
-                    border.color: selected ? Theme.accent : Theme.cardBorder
+                    background: Rectangle {
+                        radius: fchip.radius
+                        color: fchip.selected ? Theme.accentSoft : fchip.hovered ? Theme.fieldHover : "transparent"
+                        border.color: fchip.selected ? Theme.accent : Theme.cardBorder
+                    }
+                    Accessible.checkable: true
+                    Accessible.checked: selected
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     Row {
                         id: fRow
                         anchors.centerIn: parent
                         spacing: 4
                         Icon { visible: fchip.iconName !== ""; name: fchip.iconName; size: 12; color: fchip.selected ? Theme.accentText : Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: fchip.label; color: fchip.selected ? Theme.accentText : Theme.textMuted; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+                        Text { text: fchip.text; color: fchip.selected ? Theme.accentText : Theme.textMuted; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
                     }
-                    MouseArea { id: fArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: fchip.picked() }
                 }
-                FilterChip { label: qsTr("Alle"); selected: side.feature === ""; onPicked: side.feature = "" }
-                FilterChip { label: "P2P"; selected: side.feature === "p2p"; onPicked: side.feature = side.feature === "p2p" ? "" : "p2p" }
-                FilterChip { label: "Streaming"; selected: side.feature === "streaming"; onPicked: side.feature = side.feature === "streaming" ? "" : "streaming" }
-                FilterChip { label: "Tor"; selected: side.feature === "tor"; onPicked: side.feature = side.feature === "tor" ? "" : "tor" }
-                FilterChip { label: "Secure Core"; iconName: "security-high"; selected: side.secureCore; onPicked: side.secureCore = !side.secureCore }
+                FilterChip { text: qsTr("Alle"); selected: side.feature === ""; onClicked: side.feature = "" }
+                FilterChip { text: "P2P"; selected: side.feature === "p2p"; onClicked: side.feature = side.feature === "p2p" ? "" : "p2p" }
+                FilterChip { text: "Streaming"; selected: side.feature === "streaming"; onClicked: side.feature = side.feature === "streaming" ? "" : "streaming" }
+                FilterChip { text: "Tor"; selected: side.feature === "tor"; onClicked: side.feature = side.feature === "tor" ? "" : "tor" }
+                FilterChip { text: "Secure Core"; iconName: "security-high"; selected: side.secureCore; onClicked: side.secureCore = !side.secureCore }
             }
 
             Text {
@@ -194,32 +231,29 @@ Rectangle {
             }
 
             // ---------- profiles ----------
-            ListView {
+            RowList {
                 id: profileList
                 visible: side.tab === 3
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
                 spacing: 6
                 model: backend.profiles
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 header: Text {
                     width: profileList.width
                     text: qsTr("Ein Klick verbindet mit Ziel und Einstellungen des Profils.")
                     color: Theme.textFaint; font.pixelSize: 11; wrapMode: Text.WordWrap
                     bottomPadding: 8; leftPadding: 2
                 }
-                delegate: Rectangle {
+                delegate: ListEntry {
                     id: prow
                     required property var modelData
                     width: ListView.view.width - 4
-                    height: 58
+                    height: Math.max(58, about.implicitHeight + 16)
                     radius: 9
-                    readonly property bool hovered: prowHover.hovered
-                    color: hovered ? Theme.rowHover : Theme.field
-                    HoverHandler { id: prowHover }
-                    MouseArea { id: pArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: backend.connectProfile(prow.modelData.id) }
+                    text: modelData.name
+                    Accessible.description: side.profileText(modelData)
+                    color: lit ? Theme.rowHover : Theme.field
+                    onClicked: { rest(); backend.connectProfile(modelData.id) }
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 10
@@ -230,14 +264,16 @@ Rectangle {
                             Icon { anchors.centerIn: parent; name: prow.modelData.icon || "bookmarks"; size: 16; color: Theme.accentText }
                         }
                         ColumnLayout {
+                            id: about
                             Layout.fillWidth: true
                             spacing: 1
-                            Text { text: prow.modelData.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
-                            Text { text: side.profileText(prow.modelData); color: Theme.textFaint; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                            Text { textFormat: Text.PlainText; text: prow.text; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
+                            Text { textFormat: Text.PlainText; text: side.profileText(prow.modelData); color: Theme.textFaint; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         }
                         AppButton {
-                            opacity: prow.hovered ? 1 : 0
-                            enabled: prow.hovered
+                            opacity: prow.lit ? 1 : 0
+                            enabled: prow.lit
+                            focusPolicy: Qt.TabFocus
                             kind: "ghost"; iconName: "document-edit"; implicitHeight: 28; leftPadding: 5; rightPadding: 5
                             onClicked: side.profileEditRequested(prow.modelData)
                             ToolTip.visible: hovered; ToolTip.text: qsTr("Profil bearbeiten")
@@ -245,9 +281,9 @@ Rectangle {
                         // connect: a round play button, filled while the card is hovered
                         Rectangle {
                             implicitWidth: 28; implicitHeight: 28; radius: 14
-                            color: prow.hovered ? Theme.accent : Theme.accentSoft
+                            color: prow.lit ? Theme.accent : Theme.accentSoft
                             Behavior on color { ColorAnimation { duration: 120 } }
-                            Icon { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; name: "media-playback-start"; size: 12; color: prow.hovered ? "#ffffff" : Theme.accentText }
+                            Icon { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; name: "media-playback-start"; size: 12; color: prow.lit ? "#ffffff" : Theme.accentText }
                         }
                     }
                 }
@@ -273,41 +309,42 @@ Rectangle {
                     }
                     Repeater {
                         model: backend.serverLists
-                        delegate: Rectangle {
+                        delegate: ListEntry {
                             id: lrow
                             required property var modelData
                             width: parent.width
                             height: 46
                             radius: 9
-                            readonly property bool hovered: lrowHover.hovered
+                            text: modelData.name
+                            Accessible.description: modelData.entries.join(", ")
                             readonly property bool active: side.status.state !== "disconnected"
                                 && modelData.entries.some(e => e === side.status.countryCode || e === side.status.server)
-                            color: hovered ? Theme.rowHover : Theme.field
-                            HoverHandler { id: lrowHover }
-                            MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: backend.connectList(lrow.modelData.id) }
+                            color: lit ? Theme.rowHover : Theme.field
+                            onClicked: { rest(); backend.connectList(modelData.id) }
                             RowLayout {
                                 anchors.fill: parent
                                 anchors.leftMargin: 10
                                 anchors.rightMargin: 8
                                 spacing: 10
-                                Icon { name: lrow.modelData.icon || "view-list-details"; size: 16; color: lrow.active ? Theme.greenText : Theme.accentText }
+                                Icon { name: lrow.modelData.icon || "view-list-details"; size: 16; color: lrow.active ? side.activeText : Theme.accentText }
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 0
-                                    Text { text: lrow.modelData.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
-                                    Text { text: lrow.modelData.entries.join(", "); color: Theme.textFaint; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Text { textFormat: Text.PlainText; text: lrow.text; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Text { textFormat: Text.PlainText; text: lrow.modelData.entries.join(", "); color: Theme.textFaint; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
                                 }
                                 AppButton {
-                                    opacity: lrow.hovered ? 1 : 0
-                                    enabled: lrow.hovered
+                                    opacity: lrow.lit || activeFocus ? 1 : 0
+                                    enabled: opacity > 0
+                                    focusPolicy: Qt.TabFocus
                                     kind: "ghost"; iconName: "document-edit"; implicitHeight: 28; leftPadding: 5; rightPadding: 5
                                     onClicked: listDialog.edit(lrow.modelData)
                                     ToolTip.visible: hovered; ToolTip.text: qsTr("Liste bearbeiten")
                                 }
                                 Rectangle {
                                     implicitWidth: 26; implicitHeight: 26; radius: 13
-                                    color: lrow.hovered ? Theme.accent : Theme.accentSoft
-                                    Icon { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; name: "media-playback-start"; size: 11; color: lrow.hovered ? "#ffffff" : Theme.accentText }
+                                    color: lrow.lit ? Theme.accent : Theme.accentSoft
+                                    Icon { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; name: "media-playback-start"; size: 11; color: lrow.lit ? "#ffffff" : Theme.accentText }
                                 }
                             }
                         }
@@ -320,72 +357,57 @@ Rectangle {
                 }
             }
 
-            ListView {
+            RowList {
                 id: list
                 visible: side.tab !== 3
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                spacing: 1
                 model: countryModel
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                delegate: Rectangle {
+                delegate: ListEntry {
                     id: row
                     required property var model
                     readonly property var modelData: model
                     readonly property bool active: side.status.state !== "disconnected" && side.status.countryCode === modelData.code
-                    readonly property bool fav: side.favorites.indexOf(modelData.code) >= 0
+                    // with a filter on, the button looks for a server that fits it
+                    readonly property bool usable: side.usable(modelData)
+                    readonly property bool inUse: active && side.busyOrUp && !side.filtering
                     width: ListView.view.width - 4
                     height: 44
-                    radius: 7
-                    // one hover state for the whole row: child MouseAreas (star, connect)
-                    // can't take it away, so nothing toggles back and forth under the mouse
-                    readonly property bool hovered: rowHover.hovered
-                    color: active ? Theme.greenBg : hovered ? Theme.rowHover : "transparent"
-                    HoverHandler { id: rowHover }
-
-                    MouseArea {
-                        id: rowArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            side.openCode = row.modelData.code
-                            side.justOpened = true
-                            justOpenedTimer.restart()
-                        }
-                    }
+                    text: modelData.name
+                    Accessible.description: summary.text
+                    color: active ? side.activeColor : lit ? Theme.rowHover : "transparent"
+                    onClicked: side.openPage(modelData.code, marked)
 
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 8
                         anchors.rightMargin: 8
                         spacing: 9
-                        CodeBadge { code: row.modelData.code; active: row.active }
+                        CodeBadge { code: row.modelData.code; active: row.active && side.up }
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 0
-                            Text { text: row.modelData.name; color: row.modelData.locked ? Theme.textMuted : Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
+                            Text { textFormat: Text.PlainText; text: row.text; color: row.usable ? Theme.text : Theme.textMuted; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
                             Text {
+                                id: summary
                                 // with a measured ping, the ping replaces the number of cities
-                                text: row.modelData.locked ? qsTr("Nur mit Plus")
+                                // || 0: a row that is about to go is translated without its data
+                                text: !row.usable ? (row.modelData.maintenance ? qsTr("In Wartung") : qsTr("Nur mit Plus"))
                                     : side.pingCountries[row.modelData.code] !== undefined
-                                      ? qsTr("%n Server · %1 ms", "", row.modelData.count).arg(Math.round(side.pingCountries[row.modelData.code]))
-                                      : qsTr("%n Städte", "", row.modelData.cities) + " · " + qsTr("%n Server", "", row.modelData.count)
+                                      ? qsTr("%n Server · %1 ms", "", row.modelData.count || 0).arg(Math.round(side.pingCountries[row.modelData.code]))
+                                      : qsTr("%n Städte", "", row.modelData.cities || 0) + " · " + qsTr("%n Server", "", row.modelData.count || 0)
                                 color: Theme.textFaint; font.pixelSize: 11
                                 elide: Text.ElideRight; Layout.fillWidth: true
                             }
                         }
                         // star, connect button on hover, load otherwise
-                        Icon {
+                        Star {
+                            Layout.margins: -4      // as wide as its icon
                             // keeps its place when hidden, so the row's layout never shifts
-                            opacity: row.fav || row.hovered ? 1 : 0
-                            name: row.fav ? "starred" : "non-starred-symbolic"
-                            color: row.fav ? Theme.amber : Theme.textMuted
-                            size: 16
-                            MouseArea { id: starArea; anchors.fill: parent; anchors.margins: -4; hoverEnabled: true; onClicked: backend.toggleFavorite(row.modelData.code) }
+                            opacity: fav || row.lit ? 1 : 0
+                            tabStop: row.lit
+                            country: row.modelData
                         }
                         Item {
                             implicitWidth: 64
@@ -394,30 +416,27 @@ Rectangle {
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
                                 load: row.modelData.load
-                                visible: !row.hovered || row.modelData.locked
+                                visible: !row.lit || !row.usable
                             }
-                            Rectangle {
+                            Pressable {
+                                id: goButton
                                 anchors.fill: parent
                                 radius: 6
-                                visible: row.hovered && !row.modelData.locked
-                                color: goArea.containsMouse ? Theme.accentHover : Theme.accent
-                                Text { anchors.centerIn: parent; text: row.active ? qsTr("Aktiv") : qsTr("Verbinden"); color: "#fff"; font.pixelSize: 11 }
-                                MouseArea { id: goArea; anchors.fill: parent; hoverEnabled: true; onClicked: side.connectTo(row.modelData.code) }
+                                visible: row.lit && row.usable
+                                text: row.inUse ? qsTr("Aktiv") : qsTr("Verbinden")
+                                background: Rectangle { radius: goButton.radius; color: goButton.hovered ? Theme.accentHover : Theme.accent }
+                                Text { anchors.centerIn: parent; text: goButton.text; color: "#fff"; font.pixelSize: 11 }
+                                onClicked: if (!row.inUse) side.connectTo(row.modelData.code)
                             }
                         }
                     }
                 }
 
-                Text {
-                    anchors.centerIn: parent
-                    width: parent.width - 30
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.WordWrap
+                EmptyNote {
                     visible: list.count === 0
-                    color: Theme.textMuted
-                    font.pixelSize: 12
-                    text: search.text ? qsTr("Kein Land gefunden.")
-                        : side.filtering && side.tab === 0 ? qsTr("Kein Land hat Server mit dieser Kombination.")
+                    text: side.listed.length > 0 && side.fitting.length === 0
+                          ? (backend.account.tier > 0 ? qsTr("Kein Land hat Server mit dieser Kombination.") : qsTr("Nur mit Plus"))
+                        : search.text ? qsTr("Kein Land gefunden.")
                         : side.tab === 1 ? qsTr("Markiere Länder mit dem Stern, dann erscheinen sie hier.")
                         : side.tab === 2 ? qsTr("Hier stehen die Länder, mit denen du zuletzt verbunden warst.")
                         : qsTr("Serverliste wird geladen …")
@@ -431,43 +450,36 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 10
+            Keys.onEscapePressed: side.closePage(true)
 
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
-                AppButton { kind: "ghost"; iconName: "go-previous"; implicitHeight: 32; leftPadding: 6; rightPadding: 6; onClicked: side.openCode = "" }
-                CodeBadge { code: side.openCode; active: side.status.state !== "disconnected" && side.status.countryCode === side.openCode }
-                Text { text: side.openCountry ? side.openCountry.name : ""; color: Theme.text; font.pixelSize: 16; elide: Text.ElideRight; Layout.fillWidth: true }
-                Icon {
-                    readonly property bool fav: side.favorites.indexOf(side.openCode) >= 0
-                    name: fav ? "starred" : "non-starred-symbolic"
-                    color: fav ? Theme.amber : Theme.textMuted
-                    size: 18
-                    MouseArea { anchors.fill: parent; anchors.margins: -5; onClicked: backend.toggleFavorite(side.openCode) }
-                }
+                AppButton { id: backButton; kind: "ghost"; iconName: "go-previous"; Accessible.name: qsTr("Zurück"); implicitHeight: 32; leftPadding: 6; rightPadding: 6; onClicked: side.closePage(marked) }
+                CodeBadge { code: side.openCode; active: side.up && side.status.countryCode === side.openCode }
+                Text { textFormat: Text.PlainText; text: side.openCountry ? side.openCountry.name : ""; color: Theme.text; font.pixelSize: 16; elide: Text.ElideRight; Layout.fillWidth: true }
+                Star { Layout.margins: -4; size: 18; country: side.openCountry || ({}) }
             }
 
             AppButton {
+                id: fastestButton
                 Layout.fillWidth: true
                 kind: "primary"
                 iconName: "network-connect"
-                text: side.filtering ? qsTr("Schnellsten %1-Server").arg(side.filterLabel)
-                                     : qsTr("Schnellsten Server verbinden")
-                enabled: side.openCountry && !side.openCountry.locked
-                onClicked: side.connectTo(side.openCode)
+                text: side.fastestText || qsTr("Schnellsten Server verbinden")
+                enabled: side.openCountry && side.usable(side.openCountry)
+                // it stays where it is while the VPN connects, unlike the big button of the main view
+                onClicked: { rest(); side.connectTo(side.openCode) }
             }
 
-            ListView {
+            RowList {
                 id: serverList
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                spacing: 1
                 model: serverModel
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 section.property: "city"
                 section.delegate: Text {
+                    textFormat: Text.PlainText
                     required property string section
                     text: section
                     color: Theme.textFaint
@@ -477,7 +489,7 @@ Rectangle {
                     leftPadding: 4
                 }
 
-                delegate: Rectangle {
+                delegate: ListEntry {
                     id: srow
                     required property var model
                     readonly property var modelData: model
@@ -485,18 +497,13 @@ Rectangle {
                     readonly property bool usable: modelData.enabled && !modelData.locked
                     width: ListView.view.width - 4
                     height: 36
-                    radius: 7
-                    color: active ? Theme.greenBg : sArea.containsMouse && usable ? Theme.rowHover : "transparent"
-
-                    MouseArea {
-                        id: sArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: srow.usable ? Qt.PointingHandCursor : Qt.ArrowCursor
-                        onClicked: if (srow.usable) backend.connectServer(srow.modelData.name)
-                    }
-                    ToolTip.visible: sArea.containsMouse && !srow.usable
-                    ToolTip.text: srow.modelData.locked ? qsTr("Nur mit Plus") : qsTr("In Wartung")
+                    text: modelData.name
+                    Accessible.description: usable ? modelData.load + " %" : ToolTip.text
+                    color: active ? side.activeColor : lit && usable ? Theme.rowHover : "transparent"
+                    cursorShape: usable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: if (usable && !(active && side.busyOrUp)) backend.connectServer(modelData.name)
+                    ToolTip.visible: (hovered || marked) && !usable
+                    ToolTip.text: modelData.locked ? qsTr("Nur mit Plus") : qsTr("In Wartung")
 
                     RowLayout {
                         anchors.fill: parent
@@ -504,7 +511,8 @@ Rectangle {
                         anchors.rightMargin: 8
                         spacing: 6
                         Text {
-                            text: srow.modelData.name
+                            textFormat: Text.PlainText
+                            text: srow.text
                             color: srow.usable ? Theme.text : Theme.textFaint
                             font.pixelSize: 13
                             Layout.fillWidth: true
@@ -528,15 +536,21 @@ Rectangle {
                             text: Math.round(side.pingServers[srow.modelData.name] || 0) + " ms"
                             color: Theme.textFaint; font.pixelSize: 11
                         }
-                        Text { visible: srow.usable; text: srow.modelData.load + " %"; color: Theme.textMuted; font.pixelSize: 11; Layout.preferredWidth: 32; horizontalAlignment: Text.AlignRight }
+                        Text { textFormat: Text.PlainText; visible: srow.usable; text: srow.modelData.load + " %"; color: Theme.textMuted; font.pixelSize: 11; Layout.preferredWidth: 32; horizontalAlignment: Text.AlignRight }
                         LoadBar { visible: srow.usable; load: srow.modelData.load; width: 28 }
                     }
+                }
+
+                // the servers can change while the page is open
+                EmptyNote {
+                    visible: serverList.count === 0
+                    text: side.filtering ? qsTr("Kein Server in diesem Land passt zum Filter.") : qsTr("Dieses Land hat zurzeit keine Server.")
                 }
             }
         }
 
         // ---------- account footer ----------
-        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+        Divider {}
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
@@ -548,19 +562,21 @@ Rectangle {
             ColumnLayout {
                 spacing: 0
                 Layout.fillWidth: true
-                Text { text: backend.account.name; color: Theme.text; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
-                Text { text: backend.account.plan ? qsTr("Tarif %1").arg(backend.account.plan) : ""; color: Theme.textFaint; font.pixelSize: 11 }
+                Text { textFormat: Text.PlainText; text: backend.account.name; color: Theme.text; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                Text { textFormat: Text.PlainText; text: backend.account.plan ? qsTr("Tarif %1").arg(backend.account.plan) : ""; color: Theme.textFaint; font.pixelSize: 11 }
             }
             AppButton { kind: "ghost"; iconName: "configure"; implicitHeight: 32; leftPadding: 7; rightPadding: 7; onClicked: side.settingsRequested(); ToolTip.visible: hovered; ToolTip.text: qsTr("Einstellungen") }
         }
     }
 
-    // swallows clicks right after a country was opened (see justOpened)
-    MouseArea {
-        id: clickBlocker
-        anchors.fill: parent
-        z: 100
-        enabled: side.justOpened
-        acceptedButtons: Qt.AllButtons
+    component Star: IconButton {
+        property var country
+        readonly property bool fav: side.favorites.indexOf(country.code) >= 0
+        iconName: fav ? "starred" : "non-starred-symbolic"
+        color: fav ? Theme.amber : Theme.textMuted
+        Accessible.name: qsTr("%1 als Favorit").arg(country.name)
+        Accessible.checkable: true
+        Accessible.checked: fav
+        onClicked: backend.toggleFavorite(country.code)
     }
 }

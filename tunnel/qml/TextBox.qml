@@ -13,5 +13,6 @@ TextField {
     font.pixelSize: 13
     font.family: mono ? "monospace" : font.family
     selectByMouse: true
+    Accessible.name: placeholderText
     background: Rectangle { radius: Theme.radius; color: Theme.field; border.color: box.activeFocus ? Theme.accent : "transparent"; implicitHeight: 34 }
 }

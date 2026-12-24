@@ -22,7 +22,7 @@ SettingsPage {
     Note {
         text: backend.status.state === "connected"
               ? qsTr("Misst Ping, Download und Upload durch den Tunnel über %1. Dauert etwa 20 Sekunden und lädt je nach Leitung einige hundert MB.").arg(backend.status.server)
-              : qsTr("Du bist nicht verbunden: der Test misst deine Leitung ohne VPN. So kannst du später vergleichen, was der Tunnel kostet.")
+              : qsTr("Du bist nicht verbunden: Der Test misst deine Leitung ohne VPN. So kannst du später vergleichen, was der Tunnel kostet.")
     }
 
     RowLayout {
@@ -91,7 +91,7 @@ SettingsPage {
                 text: visible ? qsTr("Mit VPN zuletzt %1 % der Download-Geschwindigkeit ohne VPN.")
                                 .arg(Math.round(100 * page.lastVpn.down / page.lastPlain.down)) : ""
             }
-            Text { visible: (page.sp.error || "") !== ""; text: page.sp.error || ""; color: Theme.redText; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Note { visible: text !== ""; text: page.sp.error || ""; color: Theme.redText }
         }
     }
 
@@ -115,6 +115,7 @@ SettingsPage {
                 CodeBadge { visible: rrow.modelData.vpn; code: rrow.modelData.country || "" }
                 Icon { visible: !rrow.modelData.vpn; name: "network-wired"; size: 16; color: Theme.textFaint }
                 Text {
+                    textFormat: Text.PlainText
                     text: rrow.modelData.vpn ? rrow.modelData.server : qsTr("Ohne VPN")
                     color: rrow.modelData.vpn ? Theme.text : Theme.textMuted; font.pixelSize: 13
                     Layout.preferredWidth: 90; elide: Text.ElideRight
@@ -130,7 +131,7 @@ SettingsPage {
         }
     }
     Note {
-        text: qsTr("Gemessen wird gegen speed.cloudflare.com. Proton sieht dabei nichts, Cloudflare sieht die Adresse, von der du testest.")
+        text: qsTr("Gemessen wird gegen speed.cloudflare.com. Cloudflare sieht die Adresse, von der du testest. Mit VPN läuft die Messung durch den Server von Proton.")
         font.pixelSize: 11
         color: Theme.textFaint
     }

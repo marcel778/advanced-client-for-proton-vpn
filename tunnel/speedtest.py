@@ -8,8 +8,11 @@ Speed test against Cloudflare's public speed test endpoints
 Runs only when the user starts it. With VPN, everything goes through the
 tunnel, so the result shows the speed of the connection as it is.
 """
+import fcntl
 import http.client
 import ssl
+import struct
+import termios
 import threading
 import time
 
@@ -18,6 +21,7 @@ PHASE_SECONDS = 8          # length of the download and of the upload phase
 STREAMS = 4                # parallel connections, as most speed tests use
 DOWN_CHUNK = 25_000_000    # bytes per download request
 UP_CHUNK = 4_000_000       # bytes per upload request
+MAX_ANSWER = 65536         # bytes read of an answer that should be empty or short
 WARMUP = 1.0               # seconds at the start of a phase that do not count
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) speedtest"
 
@@ -37,7 +41,6 @@ class HTTPStatusError(Exception):
 def _checked(resp):
     """Error pages (rate limit, blocked) must not count as measured data."""
     if resp.status != 200:
-        resp.read()
         raise HTTPStatusError(f"HTTP {resp.status} {resp.reason}".strip())
     return resp
 
@@ -56,7 +59,7 @@ def _ping(cancel) -> tuple:
             conn.request("GET", "/__down?bytes=0", headers={"User-Agent": USER_AGENT})
             resp = _checked(conn.getresponse())
             seen_ip = resp.getheader("cf-meta-ip", "") or seen_ip
-            resp.read()
+            resp.read(MAX_ANSWER)
             if i:                       # the first one includes the TLS handshake
                 times.append((time.perf_counter() - t0) * 1000)
     finally:
@@ -77,6 +80,21 @@ class _Meter:
         self.total = 0
         self.counted = 0           # bytes after the warm-up
         self._last_report = 0.0
+        # Upload: a write returns as soon as the data lies in the kernel's send buffer, on a slow
+        # line long before it is sent. What waited there at the end of the warm-up counts, what
+        # still waits now does not.
+        self.uploads = []          # the connections
+        self.carried = 0
+
+    def unsent(self) -> int:
+        """Bytes of the upload that the other side has not confirmed yet."""
+        waiting = 0
+        for conn in list(self.uploads):
+            try:
+                waiting += struct.unpack("i", fcntl.ioctl(conn.sock, termios.TIOCOUTQ, bytes(4)))[0]
+            except (TypeError, ValueError, OSError):      # not connected at the moment
+                pass
+        return waiting
 
     def add(self, n):
         now = time.perf_counter()
@@ -97,8 +115,10 @@ class _Meter:
         elapsed = now - self.start - WARMUP
         if elapsed <= 0:
             elapsed = max(now - self.start, 0.001)
-            return self.total * 8 / elapsed / 1e6
-        return self.counted * 8 / elapsed / 1e6
+            sent = self.total
+        else:
+            sent = self.carried + self.counted
+        return max(0, sent - self.unsent()) * 8 / elapsed / 1e6
 
     def over(self) -> bool:
         return time.perf_counter() >= self.end
@@ -116,15 +136,26 @@ def _run_streams(worker, meter, cancel):
             errors.append(exc)
 
     threads = [threading.Thread(target=guarded, daemon=True) for _ in range(STREAMS)]
+
+    def wait_until(moment):
+        for t in threads:
+            t.join(max(0.0, moment - time.perf_counter()))
+
     for t in threads:
         t.start()
-    for t in threads:
-        t.join(PHASE_SECONDS + 20)
+    # read at the exact time: on a slow line the threads come by too rarely
+    wait_until(meter.start + WARMUP)
+    meter.carried = meter.unsent()
+    wait_until(meter.end)
+    rate = meter.rate()
+    wait_until(meter.end + 20)
+    for conn in meter.uploads:
+        conn.close()               # not earlier: a closed connection cannot say what it still held
     if cancel.is_set():
         raise Cancelled()
-    if meter.counted == 0 and errors:
+    if errors and (meter.counted == 0 or len(errors) == len(threads)):
         raise errors[0]
-    return round(meter.rate(), 1)
+    return round(rate, 1)
 
 
 def _download(progress, cancel) -> float:
@@ -169,17 +200,15 @@ def _upload(progress, cancel) -> float:
 
     def worker():
         conn = _connection()
-        try:
-            while not meter.over():
-                try:
-                    conn.request("POST", "/__up", body=body(),
-                                 headers={"User-Agent": USER_AGENT, "Content-Length": str(UP_CHUNK),
-                                          "Content-Type": "application/octet-stream"})
-                    _checked(conn.getresponse()).read()
-                except _TimeUp:
-                    break
-        finally:
-            conn.close()
+        meter.uploads.append(conn)
+        while not meter.over():
+            try:
+                conn.request("POST", "/__up", body=body(),
+                             headers={"User-Agent": USER_AGENT, "Content-Length": str(UP_CHUNK),
+                                      "Content-Type": "application/octet-stream"})
+                _checked(conn.getresponse()).read(MAX_ANSWER)
+            except _TimeUp:
+                break
 
     return _run_streams(worker, meter, cancel)
 

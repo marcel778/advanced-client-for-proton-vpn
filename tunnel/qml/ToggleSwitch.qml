@@ -10,6 +10,20 @@ Switch {
     padding: 0
     implicitWidth: 36
     implicitHeight: 20
+    Accessible.name: (parent && parent.title) || ""      // of the SettingRow
+    // A double click counts as one click, as on every button (see Pressable). A handler
+    // alone does not do it here: the second release would still turn the switch.
+    onDoubleClicked: checkable = false
+    onReleased: checkable = true
+    onCanceled: checkable = true
+    // after a click, Space and Enter do nothing (see Pressable)
+    property bool byMouse: false
+    onFocusReasonChanged: if (focusReason === Qt.MouseFocusReason) byMouse = true
+    onVisualFocusChanged: if (visualFocus) byMouse = false
+    function pressKey(event) { if (!byMouse && !event.isAutoRepeat) click() }
+    Keys.onSpacePressed: event => event.accepted = byMouse || event.isAutoRepeat
+    Keys.onReturnPressed: event => pressKey(event)
+    Keys.onEnterPressed: event => pressKey(event)
     indicator: Rectangle {
         width: 36
         height: 20
@@ -28,4 +42,5 @@ Switch {
         }
     }
     contentItem: Item {}
+    FocusFrame { visible: control.visualFocus; anchors.margins: -4; radius: 14 }
 }

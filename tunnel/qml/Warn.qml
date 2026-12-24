@@ -4,4 +4,4 @@
 import QtQuick
 import QtQuick.Layouts
 
-Text { color: Theme.amberText; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+Text { textFormat: Text.PlainText; color: Theme.amberText; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }

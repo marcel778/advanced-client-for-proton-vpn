@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # apvc: controls the running Advanced Client for Proton VPN (apvc --help).
 # Works as a symlink too, e.g. ~/.local/bin/apvc.
-# -P: never import modules from the current directory (a json.py there, say).
+# Never import modules from the current directory (a json.py there, say): neither "-m" nor
+# PYTHONPATH is safe there, and Python's option -P exists only since 3.11.
 DIR="$(dirname "$(readlink -f "$0")")"
 PY=python3
 [ -x "$DIR/.venv/bin/python" ] && PY="$DIR/.venv/bin/python"
-PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -P -m tunnel.cli "$@"
+unset PYTHONPATH
+exec "$PY" -c 'import sys; sys.path[0] = sys.argv.pop(1); from tunnel.cli import main; sys.exit(main())' "$DIR" "$@"

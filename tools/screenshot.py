@@ -39,7 +39,7 @@ def main(out_dir: str):
     service = DemoService()
     # in-memory settings: the steps below must not change the real config.json
     backend = Backend(service, config=AppConfig(path=None), history=demo_history(), latency=LatencyStore(path=None))
-    # SHOT_LANG=en|de|fr|es picks the language (default German, as in the README pictures)
+    # SHOT_LANG=en|de|fr|es picks the language (default German; the pictures in the README use en)
     from tunnel import i18n
     backend._config.set("language", os.environ.get("SHOT_LANG", "de"))
     backend.apply_language()
@@ -59,6 +59,7 @@ def main(out_dir: str):
     ctx.setContextProperty("startHidden", False)
     engine.load(QUrl.fromLocalFile(str(QML_DIR / "Main.qml")))
     win = engine.rootObjects()[0]
+    QMetaObject.invokeMethod(win, "needSettings")
     service.start()
     import time as _t; _t0 = _t.time()
     if len(sys.argv) > 3:

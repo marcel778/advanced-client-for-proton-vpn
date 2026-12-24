@@ -43,7 +43,7 @@ These are installed separately and loaded when the app runs. Their licenses appl
 | Proton VPN Linux libraries: `python3-proton-vpn-api-core`, `python3-proton-core`, `python3-proton-keyring-linux` and related packages | GPL-3.0-or-later, © Proton AG | installed with the official Proton VPN app |
 | Proton VPN local agent (`python3-proton-vpn-local-agent`), used for the NetShield counter; its CA certificate is read from the installed package at runtime and not copied | © Proton AG, see the package | installed with the official Proton VPN app |
 | Qt 6 / PySide6 (Qt for Python) | LGPL-3.0 (among others), © The Qt Company | installed with `pip` from PyPI |
-| Icon theme (for example Breeze) | the theme's own license (Breeze: mainly LGPL) | your desktop environment |
+| Icon theme (for example Breeze) | the theme's own license (Breeze: mainly LGPL) | your desktop environment, or the Breeze package of your distribution |
 | iso-codes (localized country names) | LGPL-2.1-or-later | your distribution |
 
 ## Code modelled on other projects

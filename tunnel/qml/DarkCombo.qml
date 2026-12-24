@@ -13,12 +13,15 @@ ComboBox {
     implicitHeight: 34
     leftPadding: 12
     font.pixelSize: 13
+    Accessible.name: (parent && parent.title) || ""      // of the SettingRow
     background: Rectangle {
         radius: 8
         color: combo.hovered ? Theme.fieldHover : Theme.field
-        border.color: combo.visualFocus ? Theme.accent : Theme.cardBorder
+        border.color: Theme.cardBorder
+        FocusFrame { visible: combo.visualFocus; radius: 8 }
     }
     contentItem: Text {
+        textFormat: Text.PlainText
         text: combo.displayText
         color: Theme.text
         font: combo.font
@@ -39,6 +42,7 @@ ComboBox {
         contentItem: Item {
             implicitHeight: 20
             Text {
+                textFormat: Text.PlainText
                 anchors.left: parent.left
                 anchors.right: betaTag.visible ? betaTag.left : parent.right
                 anchors.rightMargin: 6
@@ -61,6 +65,8 @@ ComboBox {
         }
         background: Rectangle { radius: 6; color: highlighted ? Theme.rowSelected : "transparent" }
     }
+    // swallows the second half of a double click, which would close the list again
+    MouseArea { anchors.fill: parent; onPressed: mouse => mouse.accepted = Theme.secondPress }
     popup: Popup {
         y: combo.height + 4
         width: combo.width

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 pragma Singleton
 import QtQuick
+import QtQuick.Controls.Basic
 
 QtObject {
     // surfaces
@@ -46,6 +47,11 @@ QtObject {
     readonly property int radius: 8
     readonly property int radiusLarge: 12
 
+    // True during the second press of a double click (set in Main.qml). It must not close the
+    // dialog or menu that the first one has opened.
+    property bool secondPress: false
+    readonly property int closePolicy: secondPress ? Popup.CloseOnEscape : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
     // Brings a ListModel in line with an array of objects. If the entries are
     // the same ones in the same order (compared by `key`), only their values
     // are updated: the view keeps its delegates, scroll position and hover.
@@ -61,6 +67,25 @@ QtObject {
             model.clear()
             for (let i = 0; i < items.length; i++) model.append(items[i])
         }
+    }
+
+    // Whether a country has a server that works now and fits the filters (see filters.py)
+    function usable(country, feature, secureCore) {
+        if (!feature && !secureCore) return !country.locked
+        return country[secureCore ? "secureCore" + (feature ? "_" + feature : "") : feature] === true
+    }
+
+    // Scrolls a Flickable so that an item in it is in view: keyboard focus can go to one
+    // that is not. Not for a mouse click, the item would move away under the pointer.
+    function reveal(flick, item) {
+        let parent = item
+        while (parent && parent !== flick.contentItem) parent = parent.parent
+        if (!parent || item.byKeyboard === false || item.visualFocus === false) return
+        const top = item.mapToItem(flick.contentItem, 0, 0).y - 12
+        const bottom = top + item.height + 24
+        if (top < flick.contentY) flick.contentY = Math.max(flick.originY, top)
+        else if (bottom > flick.contentY + flick.height)
+            flick.contentY = Math.min(flick.originY + flick.contentHeight, bottom) - flick.height
     }
 
     function loadColor(load) {

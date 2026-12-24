@@ -4,16 +4,20 @@
 import QtQuick
 
 // One option of a segmented choice.
-Rectangle {
+Pressable {
     id: choice
-    property string label
+    property alias label: choice.text
     property bool selected
     signal picked()
     implicitWidth: choiceText.implicitWidth + 22
     implicitHeight: 30
     radius: 7
     opacity: enabled ? 1 : 0.5
-    color: selected ? Theme.accent : choiceArea.containsMouse ? Theme.fieldHover : Theme.field
-    Text { id: choiceText; anchors.centerIn: parent; text: choice.label; color: choice.selected ? "#fff" : Theme.text; font.pixelSize: 12 }
-    MouseArea { id: choiceArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: choice.picked() }
+    onClicked: picked()
+    Accessible.role: Accessible.RadioButton
+    Accessible.checkable: true
+    Accessible.checked: selected
+    HoverHandler { cursorShape: Qt.PointingHandCursor }
+    background: Rectangle { radius: choice.radius; color: choice.selected ? Theme.accent : choice.hovered ? Theme.fieldHover : Theme.field }
+    Text { id: choiceText; textFormat: Text.PlainText; anchors.centerIn: parent; text: choice.label; color: choice.selected ? "#fff" : Theme.text; font.pixelSize: 12 }
 }

@@ -51,15 +51,17 @@ ColumnLayout {
     Note {
         text: qsTr("Beim Betreten eines Netzes macht die App, was hier steht, einmal pro Netzwechsel. Eine Regel für ein bestimmtes Netz geht vor einer für alle Netze dieser Art. Gibt es eine Regel, schweigt der WLAN-Schutz für dieses Netz.")
     }
+    Note {
+        text: qsTr("In einem offenen WLAN gelten „VPN trennen“ und „Nichts tun“ für ein bestimmtes Netz nur, wenn du die Regel dort angelegt hast. Den Namen kann jeder nachmachen.")
+    }
 
     Repeater {
         model: rules.list
         delegate: ListRow {
             required property var modelData
-            readonly property bool current: rules.net.kind === modelData.kind && (!modelData.name || modelData.name === rules.net.name)
             text: (modelData.name ? qsTr("%1 „%2“").arg(rules.kindInfo(modelData.kind).label).arg(modelData.name)
                                   : qsTr("%1, alle").arg(rules.kindInfo(modelData.kind).label)) + "  →  " + rules.describe(modelData)
-            sub: current && backend.wifi.rule && backend.wifi.rule.id === modelData.id ? qsTr("Gilt gerade") : ""
+            sub: backend.wifi.rule && backend.wifi.rule.id === modelData.id ? qsTr("Gilt gerade") : ""
             iconName: rules.kindInfo(modelData.kind).icon
             onRemoved: backend.deleteNetworkRule(modelData.id)
         }
@@ -82,7 +84,7 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
-                DarkCombo { id: kindCombo; model: rules.kinds; Layout.preferredWidth: 170 }
+                DarkCombo { id: kindCombo; Accessible.name: qsTr("Netz"); model: rules.kinds; Layout.preferredWidth: 170 }
                 TextBox { id: nameField; Layout.fillWidth: true; placeholderText: qsTr("Name, leer = alle dieser Art") }
                 AppButton {
                     id: currentButton
@@ -90,25 +92,26 @@ ColumnLayout {
                     visible: rules.kinds.some(k => k.value === rules.net.kind)
                     kind: "ghost"; text: qsTr("Aktuelles"); implicitHeight: 32
                     onClicked: rules.prefillCurrent()
-                    ToolTip {
-                        id: currentTip
+                    NameTip {
                         visible: currentButton.hovered
                         text: rules.net.name ? qsTr("Übernimmt „%1“").arg(rules.net.name) : qsTr("Übernimmt das aktuelle Netz")
-                        // plain text: the name is the network operator's choice
-                        contentItem: Text {
-                            text: currentTip.text; textFormat: Text.PlainText
-                            font: currentTip.font; color: currentTip.palette.toolTipText; wrapMode: Text.Wrap
-                        }
                     }
                 }
             }
+            Note {
+                Layout.columnSpan: 2
+                visible: kindCombo.currentValue === "ethernet"
+                text: qsTr("Bei Kabel steht der Name meist für den Anschluss deines Rechners, nicht für das Netz: Die Regel gilt dann an jeder Netzwerkdose, auch im Hotel oder Büro.")
+            }
             Text { text: qsTr("Dann"); color: Theme.textMuted; font.pixelSize: 12 }
+            DarkCombo { id: actionCombo; Accessible.name: qsTr("Dann"); model: rules.actions; Layout.fillWidth: true }
+            Item {}
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
-                DarkCombo { id: actionCombo; model: rules.actions; Layout.preferredWidth: 240 }
                 DarkCombo {
                     id: targetCombo
+                    Accessible.name: actionCombo.displayText
                     visible: actionCombo.currentValue === "profile" || actionCombo.currentValue === "list"
                     model: rules.targets
                     Layout.fillWidth: true

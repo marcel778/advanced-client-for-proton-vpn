@@ -20,7 +20,7 @@ Rectangle {
         x: 12
         width: tile.width - 24
         spacing: 3
-        Text { text: tile.value; color: tile.valueColor; font.pixelSize: 19; elide: Text.ElideRight; width: parent.width }
-        Text { text: tile.label; color: Theme.textMuted; font.pixelSize: 11; elide: Text.ElideRight; width: parent.width }
+        Text { textFormat: Text.PlainText; text: tile.value; color: tile.valueColor; font.pixelSize: 19; elide: Text.ElideRight; width: parent.width }
+        Text { textFormat: Text.PlainText; text: tile.label; color: Theme.textMuted; font.pixelSize: 11; elide: Text.ElideRight; width: parent.width }
     }
 }

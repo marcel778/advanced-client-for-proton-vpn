@@ -21,10 +21,9 @@ Item {
     property real topInset: 0              // space covered by overlays
     property real bottomInset: 0
     property bool reduceMotion: backend.appConfig.reduceMotion === true
-    // Item.visible stays true while the window is hidden in the tray, where
-    // endless animations would only keep the GUI thread busy
-    readonly property bool shown: visible && Window.visibility !== Window.Hidden
-                                  && Window.visibility !== Window.Minimized
+    property string feature: ""            // filters chosen in the sidebar
+    property bool secureCore: false
+    signal countryPicked(string code)
 
     // projection (Web-Mercator, same as tools/build_map.py)
     readonly property var info: backend.mapInfo()
@@ -51,7 +50,7 @@ Item {
 
     Behavior on camX { enabled: root.animateCam; NumberAnimation { duration: root.camDuration; easing.type: Easing.InOutCubic } }
     Behavior on camY { enabled: root.animateCam; NumberAnimation { duration: root.camDuration; easing.type: Easing.InOutCubic } }
-    Behavior on camZoom { enabled: root.animateCam; NumberAnimation { duration: root.camDuration; easing.type: Easing.InOutCubic } }
+    Behavior on camZoom { id: zoomMove; enabled: root.animateCam; NumberAnimation { duration: root.camDuration; easing.type: Easing.InOutCubic } }
 
     function toScreen(p) {
         return Qt.point(width / 2 + (p.x - camX) * s, viewCenterY + (p.y - camY) * s)
@@ -175,9 +174,27 @@ Item {
     }
     // tools/screenshot.py sets packetPhase itself to record the animation frame by frame
     property bool freezePackets: false
-    NumberAnimation on packetPhase {
-        from: 0; to: 1; duration: root.packetDuration; loops: Animation.Infinite
-        running: root.connected && !root.reduceMotion && root.shown && !root.freezePackets
+    // What moves all the time shares one clock with few steps a second. An animation takes a step
+    // for each picture of the screen, and each step draws the whole window again: with 75 Hz, that
+    // kept a quarter of a processor core busy for as long as the window was open. Beside or behind
+    // the window somebody works with, the map stands still.
+    property real clock: 0                        // ms
+    Timer {
+        id: ticker
+        property real last: 0
+        interval: 50
+        repeat: true
+        running: !root.reduceMotion && root.visible && backend.windowShown && root.Window.active
+        onRunningChanged: last = Date.now()
+        onTriggered: {
+            const now = Date.now()
+            // after a pause of the computer, or when its clock is set, go on from where it was
+            const step = Math.max(0, Math.min(now - last, 200))
+            last = now
+            root.clock += step
+            if (root.connected && !root.freezePackets)
+                root.packetPhase = (root.packetPhase + step / root.packetDuration) % 1
+        }
     }
 
     // ---------- camera targets ----------
@@ -321,6 +338,7 @@ Item {
             readonly property point p: root.toScreen(root.project(modelData.lat, modelData.lon))
             readonly property bool isTarget: root.hasTarget && modelData.code === root.status.countryCode
             readonly property bool isFocus: modelData.code === root.focusCode
+            readonly property bool usable: Theme.usable(modelData, root.feature, root.secureCore)
             x: p.x - width / 2
             y: p.y - height / 2
             width: 18
@@ -337,7 +355,7 @@ Item {
                 height: width
                 radius: width / 2
                 color: dotItem.isFocus ? Theme.accent
-                     : dotItem.modelData.locked ? "#3d3d4c"
+                     : !dotItem.usable ? "#3d3d4c"
                      : dotArea.containsMouse ? Theme.accentText : Theme.dot
                 border.color: Theme.sea
                 border.width: 1.5
@@ -348,13 +366,17 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: if (!dotItem.modelData.locked) backend.connectCountry(dotItem.modelData.code)
+                // with a filter on, a message says that no server fits
+                onClicked: if (dotItem.usable || root.feature || root.secureCore) root.countryPicked(dotItem.modelData.code)
+                onDoubleClicked: {}     // no clicked() for the second half, see Pressable
             }
-            ToolTip {
+            NameTip {
                 visible: dotArea.containsMouse
                 delay: 250
-                text: dotItem.modelData.locked ? qsTr("%1 · nur mit Plus").arg(dotItem.modelData.name)
-                      : qsTr("%1 · %2 % Last · Klick verbindet").arg(dotItem.modelData.name).arg(dotItem.modelData.load)
+                readonly property var country: dotItem.modelData
+                text: dotItem.usable && country.load >= 0 ? qsTr("%1 · Auslastung %2 % · Klick verbindet").arg(country.name).arg(country.load)
+                    : country.name + " · " + (dotItem.usable ? qsTr("Verbinden") : country.maintenance ? qsTr("In Wartung")
+                      : country.locked || !root.account.tier ? qsTr("Nur mit Plus") : qsTr("Kein passender Server"))
             }
         }
     }
@@ -481,6 +503,7 @@ Item {
             ringColor: parent.c
             visible: !root.connected
             animate: !root.reduceMotion
+            clock: root.clock
         }
         Rectangle {
             anchors.centerIn: parent
@@ -518,6 +541,7 @@ Item {
             Behavior on scale { NumberAnimation { duration: 250; easing.type: Easing.OutBack } }
         }
         Text {
+            textFormat: Text.PlainText
             x: 10; y: -7
             text: qsTr("Eingang · %1").arg(root.status.entryName || root.status.entryCode)
             color: Theme.textMuted
@@ -539,6 +563,7 @@ Item {
             ringColor: parent.c
             visible: root.arcProgress >= 1
             animate: !root.reduceMotion
+            clock: root.clock
             duration: root.connected ? 1800 : 1000
         }
         Rectangle {
@@ -551,6 +576,7 @@ Item {
             Behavior on scale { NumberAnimation { duration: 250; easing.type: Easing.OutBack } }
         }
         Text {
+            textFormat: Text.PlainText
             x: 10; y: -7
             text: root.hasVia ? qsTr("Ausgang · %1").arg(root.status.city || root.status.countryName)
                               : (root.status.city || root.status.countryName)
@@ -588,7 +614,9 @@ Item {
     readonly property real minZoom: 0.3
     readonly property real maxZoom: 14
     function zoomAt(factor, sx, sy, animated) {
-        const z = Math.max(minZoom, Math.min(maxZoom, camZoom * factor))
+        // quick steps add up: each starts where the one before is going to end
+        const from = animated === true && userMoved ? zoomMove.targetValue || camZoom : camZoom
+        const z = Math.max(minZoom, Math.min(maxZoom, from * factor))
         const cx = width / 2, cy = viewCenterY
         // map point under (sx, sy) before and after the zoom
         const wx = camX + (sx - cx) / s, wy = camY + (sy - cy) / s
@@ -634,6 +662,8 @@ Item {
         radius: 9
         color: Theme.card
         border.color: Theme.cardBorder
+        // no hover and no click for a country dot underneath; dragging and the wheel still move the map
+        MouseArea { anchors.fill: parent; hoverEnabled: true }
         Row {
             id: legendRow
             anchors.centerIn: parent
@@ -672,8 +702,11 @@ Item {
         }
     }
 
-    // zoom buttons and the way back to the automatic view
+    // zoom buttons and the way back to the automatic view. The area behind them is for the ones
+    // that are switched off and let clicks through, as for the legend.
+    MouseArea { z: 5; anchors.fill: zoomButtons; hoverEnabled: true }
     Row {
+        id: zoomButtons
         z: 6
         spacing: 6
         anchors.right: parent.right
@@ -696,10 +729,11 @@ Item {
             iconName: "zoom-out"
             implicitHeight: 32
             implicitWidth: 32
-            leftPadding: 0
-            rightPadding: 0
+            leftPadding: 8
+            rightPadding: 8
             enabled: root.camZoom > root.minZoom + 0.001
             onClicked: root.zoomAt(1 / 1.5, root.width / 2, root.viewCenterY, true)
+            onDoubleClicked: clicked()      // here every click counts
             ToolTip.visible: hovered
             ToolTip.delay: 500
             ToolTip.text: qsTr("Herauszoomen (Mausrad oder Strg+−)")
@@ -709,10 +743,11 @@ Item {
             iconName: "zoom-in"
             implicitHeight: 32
             implicitWidth: 32
-            leftPadding: 0
-            rightPadding: 0
+            leftPadding: 8
+            rightPadding: 8
             enabled: root.camZoom < root.maxZoom - 0.001
             onClicked: root.zoomAt(1.5, root.width / 2, root.viewCenterY, true)
+            onDoubleClicked: clicked()
             ToolTip.visible: hovered
             ToolTip.delay: 500
             ToolTip.text: qsTr("Hineinzoomen (Mausrad oder Strg++)")

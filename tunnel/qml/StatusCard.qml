@@ -20,6 +20,10 @@ Rectangle {
     readonly property bool reconnecting: waitingRetry || (st === "connecting" && status.reconnectAttempt > 0)
     readonly property bool busy: st === "connecting" || st === "disconnecting" || waitingRetry
     readonly property bool paused: st === "disconnected" && status.pausedUntil > 0
+    // the permanent kill switch blocks everything as long as there is no VPN
+    readonly property bool blocked: (st === "disconnected" || st === "error") && settings.killSwitchInForce === 2
+    readonly property string error: st === "error" ? status.error || qsTr("Die Verbindung ist fehlgeschlagen.")
+                                  : st === "disconnected" ? status.error : ""
 
     signal detailsRequested()
 
@@ -63,21 +67,25 @@ Rectangle {
                 implicitHeight: 24
                 implicitWidth: pillRow.implicitWidth + 20
                 radius: 12
-                color: card.connected ? Theme.greenBg : card.busy || card.paused ? Theme.amberBg : Theme.redBg
+                readonly property bool green: backend.coverage === "full"
+                readonly property bool amber: card.connected || card.busy || card.paused
+                color: green ? Theme.greenBg : amber ? Theme.amberBg : Theme.redBg
                 Behavior on color { ColorAnimation { duration: 300 } }
                 Row {
                     id: pillRow
                     anchors.centerIn: parent
                     spacing: 6
-                    readonly property color fg: card.connected ? Theme.greenText : card.busy || card.paused ? Theme.amberText : Theme.redText
+                    readonly property color fg: pill.green ? Theme.greenText : pill.amber ? Theme.amberText : Theme.redText
                     Icon {
-                        name: card.connected ? "security-high" : card.paused ? "media-playback-pause" : card.busy ? "security-medium" : "security-low"
+                        name: pill.green ? "security-high" : card.paused ? "media-playback-pause" : pill.amber ? "security-medium" : "security-low"
                         color: pillRow.fg
                         size: 15
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
-                        text: card.connected ? qsTr("Geschützt")
+                        text: backend.coverage === "diverted" ? qsTr("Nicht vollständig geschützt")
+                            : backend.coverage === "chosen" ? qsTr("Nur ausgewählte Apps geschützt")
+                            : card.connected ? qsTr("Geschützt")
                             : card.paused ? qsTr("Pausiert")
                             : card.waitingRetry ? qsTr("Verbindung unterbrochen")
                             : card.reconnecting ? qsTr("Verbinde erneut … (Versuch %1)").arg(card.status.reconnectAttempt)
@@ -110,12 +118,17 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
+            // messages end with what to do: the card grows instead of cutting them off
+            wrapMode: Text.WordWrap
+            maximumLineCount: 4
             elide: Text.ElideRight
-            font.pixelSize: 21
+            font.pixelSize: text.length > 90 ? 16 : 21     // why the app gave up takes a few lines
             color: Theme.text
             text: {
-                if (card.st === "error") return card.status.error || qsTr("Die Verbindung ist fehlgeschlagen.")
+                if (card.error) return card.error
+                if (card.blocked) return qsTr("Internet durch den Kill Switch gesperrt, bis das VPN verbindet")
                 if (card.paused) return qsTr("VPN pausiert bis %1, deine echte IP-Adresse ist sichtbar").arg(new Date(card.status.pausedUntil).toLocaleTimeString(Qt.locale(Qt.uiLanguage), "HH:mm"))
                 if (card.st === "disconnected") return qsTr("Deine echte IP-Adresse ist sichtbar")
                 const parts = [card.status.countryName, card.status.city, card.status.server].filter(x => x)
@@ -123,10 +136,28 @@ Rectangle {
             }
         }
 
+        Warn {
+            visible: backend.coverage === "diverted"
+            text: qsTr("Ein Teil deines Verkehrs läuft am VPN vorbei, weil dein Netz eigene Wege vorgibt. Nutze ein anderes Netz, etwa den Hotspot deines Handys.")
+        }
+        Warn {
+            visible: card.status.staleDns
+            text: qsTr("Webseiten öffnen sich womöglich nicht: Der NetworkManager deines Systems hält den DNS-Server einer beendeten VPN-Verbindung fest. Starte den Rechner neu oder gib im Terminal ein: sudo systemctl restart NetworkManager")
+        }
+        Note {       // whether anything gets out after an error
+            visible: card.error !== ""
+            text: card.blocked ? qsTr("Internet durch den Kill Switch gesperrt, bis das VPN verbindet")
+                : card.st === "error" && card.status.blocked
+                  ? qsTr("Das Internet ist gesperrt, bis das VPN wieder verbindet oder du trennst.")
+                : card.st === "error" && card.status.noNames
+                  ? qsTr("Dein Verkehr läuft jetzt ohne VPN. Webseiten öffnen sich meist erst, wenn das VPN wieder verbindet oder du trennst.")
+                  : qsTr("Dein Verkehr läuft jetzt ohne VPN.")
+        }
+
         GridLayout {
             Layout.fillWidth: true
             columns: 4
-            columnSpacing: 18
+            columnSpacing: 12
             rowSpacing: 8
 
             component Stat: ColumnLayout {
@@ -138,35 +169,17 @@ Rectangle {
                 spacing: 1
                 Layout.fillWidth: true
                 Layout.preferredWidth: 1
+                Layout.alignment: Qt.AlignTop
                 Row {
                     spacing: 4
                     Icon { visible: parent.parent.iconName !== ""; name: parent.parent.iconName; size: 12; color: Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
                     Text { text: parent.parent.label; color: Theme.textMuted; font.pixelSize: 11 }
                 }
-                Row {
-                    spacing: 5
-                    Layout.fillWidth: true
-                    Text {
-                        text: stat.value || "–"
-                        color: Theme.text
-                        font.pixelSize: 13
-                        elide: Text.ElideRight
-                        width: Math.min(implicitWidth, stat.width - (copyIcon.visible ? 20 : 0))
-                        font.features: { "tnum": 1 }
-                    }
-                    Icon {
-                        id: copyIcon
-                        visible: stat.copyable && stat.value !== ""
-                        name: "edit-copy"; size: 13
-                        color: copyArea.containsMouse ? Theme.text : Theme.textFaint
-                        anchors.verticalCenter: parent.verticalCenter
-                        MouseArea {
-                            id: copyArea
-                            anchors.fill: parent; anchors.margins: -4
-                            hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: { backend.copyText(stat.value); backend.showMessage(qsTr("%1 %2 kopiert.").arg(stat.label).arg(stat.value)) }
-                        }
-                    }
+                CopyValue {
+                    value: stat.value
+                    label: stat.label
+                    copyable: stat.copyable
+                    onCopied: backend.showMessage(qsTr("%1 %2 kopiert.").arg(stat.label).arg(stat.value))
                 }
             }
 
@@ -177,7 +190,13 @@ Rectangle {
             Stat { visible: !card.connected; label: qsTr("Protokoll"); value: card.protocolLabel() }
 
             // connected
-            Stat { visible: card.connected; label: qsTr("Neue IP"); value: card.status.ip; copyable: true }
+            Stat {
+                readonly property bool tor: (card.status.features || []).indexOf("tor") >= 0
+                visible: card.connected
+                label: card.status.ipFromServer ? qsTr("IP laut Server") : qsTr("Neue IP")
+                value: tor ? qsTr("Tor-Ausgang, wechselt") : card.status.ip
+                copyable: !tor
+            }
             Stat { visible: card.connected; label: qsTr("Auslastung"); value: card.status.load >= 0 ? card.status.load + " %" : "" }
             Stat { visible: card.connected; label: qsTr("Protokoll"); value: card.protocolLabel() }
             Stat {

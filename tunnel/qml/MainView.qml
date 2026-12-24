@@ -36,6 +36,9 @@ RowLayout {
             objectName: "worldmap"
             anchors.fill: parent
             focusCode: sidebar.openCode
+            feature: sidebar.feature
+            secureCore: sidebar.secureCore
+            onCountryPicked: code => sidebar.connectTo(code)
             topInset: statusCard.y + statusCard.height
             bottomInset: parent.height - bottomBar.y
         }
@@ -66,11 +69,12 @@ RowLayout {
                 visible: w.risky === true && backend.appConfig.wifiMode !== "off" && !view.paused
                          && (view.st === "disconnected" || (view.st === "error" && !(view.status.reconnectAt > 0)))
                 Layout.fillWidth: true
-                implicitHeight: 52
+                implicitHeight: Math.max(52, bannerRow.implicitHeight + 16)
                 radius: 10
                 color: Theme.amberBg
                 border.color: "#6b5220"
                 RowLayout {
+                    id: bannerRow
                     anchors.fill: parent
                     anchors.leftMargin: 14
                     anchors.rightMargin: 8
@@ -82,16 +86,17 @@ RowLayout {
                         Text {
                             text: (wifiBanner.w.open ? qsTr("Offenes WLAN „%1“") : qsTr("Unbekanntes WLAN „%1“")).arg(wifiBanner.w.ssid)
                             textFormat: Text.PlainText     // the SSID is the network operator's choice
-                            color: Theme.amberText; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true
+                            color: Theme.amberText; font.pixelSize: 13; Layout.fillWidth: true
+                            wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
                         }
                         Text {
                             text: wifiBanner.w.open ? qsTr("Jeder im Netz kann unverschlüsselten Verkehr mitlesen. Verbinde das VPN.")
                                                     : qsTr("Du bist nicht geschützt. Verbinde das VPN oder vertraue diesem Netz.")
-                            color: Theme.textMuted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true
+                            color: Theme.textMuted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
                         }
                     }
                     AppButton { kind: "ghost"; text: qsTr("Vertrauen"); implicitHeight: 32; onClicked: backend.trustCurrentNetwork() }
-                    AppButton { kind: "primary"; iconName: "network-connect"; text: qsTr("Verbinden"); implicitHeight: 32; onClicked: backend.quickConnect() }
+                    AppButton { kind: "primary"; iconName: "network-connect"; text: qsTr("Verbinden"); implicitHeight: 32; onClicked: sidebar.connectTo("") }
                 }
             }
 
@@ -106,10 +111,13 @@ RowLayout {
                     kind: "primary"
                     iconName: "network-connect"
                     readonly property bool waiting: view.st === "error" && view.status.reconnectAt > 0
-                    text: waiting ? qsTr("Jetzt erneut versuchen") : view.st === "error" ? qsTr("Erneut verbinden") : qsTr("Schnell verbinden")
+                    readonly property bool again: view.st === "error" && view.status.server !== ""
+                    text: waiting ? qsTr("Jetzt erneut versuchen") : again ? qsTr("Erneut verbinden")
+                        : sidebar.fastestText || qsTr("Schnell verbinden")
+                    enabled: waiting || again || sidebar.canConnect
                     onClicked: waiting ? backend.retryNow()
-                             : view.st === "error" && view.status.server ? backend.connectServer(view.status.server)
-                             : backend.quickConnect()
+                             : again ? backend.connectServer(view.status.server)
+                             : sidebar.connectTo("")
                 }
                 // paused: continue now, or stay disconnected
                 AppButton {
@@ -137,8 +145,9 @@ RowLayout {
                     visible: view.st === "connected"
                     kind: "secondary"
                     iconName: "view-refresh"
-                    text: qsTr("Schnellster Server")
-                    onClicked: backend.quickConnect()
+                    text: sidebar.fastestText || qsTr("Schnellster Server")
+                    enabled: sidebar.canConnect
+                    onClicked: sidebar.connectTo("")
                 }
                 AppButton {
                     id: pauseButton
@@ -153,25 +162,32 @@ RowLayout {
                     onVisibleChanged: if (!visible) pauseMenu.close()
                     Popup {
                         id: pauseMenu
+                        focus: true
+                        closePolicy: Theme.closePolicy
+                        onOpened: if (pauseButton.byKeyboard) pauseFirst.itemAt(0).forceActiveFocus(Qt.TabFocusReason)
                         y: -height - 6
                         padding: 6
                         background: Rectangle { radius: 10; color: Theme.window; border.color: Theme.cardBorder }
                         contentItem: Column {
                             spacing: 2
+                            component Entry: AppButton {
+                                width: 230
+                                kind: "ghost"; implicitHeight: 34
+                                Keys.onUpPressed: step(-1)
+                                Keys.onDownPressed: step(1)
+                            }
                             Text { text: qsTr("Trennen und danach wieder verbinden"); color: Theme.textMuted; font.pixelSize: 11; leftPadding: 8; topPadding: 4; bottomPadding: 4 }
                             Repeater {
+                                id: pauseFirst
                                 model: [5, 15, 60]
-                                delegate: AppButton {
+                                delegate: Entry {
                                     required property int modelData
-                                    width: 230
-                                    kind: "ghost"; implicitHeight: 34
                                     text: modelData < 60 ? qsTr("%n Minuten", "", modelData) : qsTr("1 Stunde")
                                     onClicked: { pauseMenu.close(); backend.pause(modelData) }
                                 }
                             }
-                            AppButton {
-                                width: 230
-                                kind: "ghost"; implicitHeight: 34; iconName: "view-refresh"
+                            Entry {
+                                iconName: "view-refresh"
                                 text: qsTr("Stattdessen neue IP-Adresse")
                                 onClicked: { pauseMenu.close(); backend.rotateNow() }
                             }
@@ -195,27 +211,26 @@ RowLayout {
                 }
             }
 
-            RowLayout {
+            Flow {       // a second line in a narrow window
+                Layout.fillWidth: true
                 spacing: 8
-                component Chip: Rectangle {
+                component Chip: Pressable {
                     id: chip
                     property string iconName
-                    property string label
+                    property alias label: chip.text
                     property bool on: false
-                    signal clicked()
                     implicitHeight: 30
                     implicitWidth: chipRow.implicitWidth + 20
-                    radius: Theme.radius
-                    color: chipArea.containsMouse ? Theme.fieldHover : Theme.field
                     opacity: 0.96
+                    background: Rectangle { radius: chip.radius; color: chip.hovered ? Theme.fieldHover : Theme.field }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     Row {
                         id: chipRow
                         anchors.centerIn: parent
                         spacing: 6
                         Icon { name: chip.iconName; size: 14; color: chip.on ? Theme.greenText : Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: chip.label; color: Theme.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                        Text { textFormat: Text.PlainText; text: chip.label; color: Theme.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                     }
-                    MouseArea { id: chipArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chip.clicked() }
                 }
                 Chip {
                     iconName: "lock"
@@ -225,21 +240,26 @@ RowLayout {
                 }
                 Chip {
                     readonly property var ns: backend.netshield
+                    // the free plan has none, whatever is still set from before
+                    readonly property int level: backend.account.tier > 0 ? view.settings.netShield || 0 : 0
                     readonly property int blocked: (ns.ads || 0) + (ns.trackers || 0) + (ns.malware || 0)
                     iconName: "security-high"
-                    on: (view.settings.netShield || 0) > 0
-                    label: (view.settings.netShield || 0) > 0 && ns.available === true && view.st === "connected"
+                    on: level > 0
+                    label: level > 0 && ns.available === true && view.st === "connected"
                            ? qsTr("NetShield · %1 blockiert").arg(Theme.formatCount(blocked))
-                           : [qsTr("NetShield aus"), qsTr("NetShield: Malware"), qsTr("NetShield: Werbung + Tracker")][view.settings.netShield || 0]
+                           : [qsTr("NetShield aus"), qsTr("NetShield: Malware"), qsTr("NetShield: Werbung + Tracker")][level]
                     onClicked: view.settingsRequested("netshield")
                 }
                 Chip {
                     readonly property var lt: backend.leakTest
-                    readonly property bool leak: (lt.checks || []).some(c => c.result === "fail")
-                    iconName: leak ? "dialog-warning" : "security-medium"
-                    on: (lt.checks || []).length > 0 && !leak
-                    label: lt.running ? qsTr("Leakage-Test läuft …") : (lt.checks || []).length === 0 ? qsTr("Leakage-Test") : leak ? qsTr("Leck gefunden") : qsTr("Kein Leck")
-                    onClicked: { view.settingsRequested("leak"); if (!lt.running) backend.runLeakTest() }
+                    objectName: "leakChip"
+                    iconName: lt.verdict === "leak" ? "dialog-warning" : "security-medium"
+                    on: lt.verdict === "ok" && !lt.running
+                    label: lt.running ? qsTr("Leakage-Test läuft …")
+                         : ({ leak: qsTr("Leck gefunden"), warn: qsTr("Leakage-Test: bitte prüfen"),
+                              partial: qsTr("Leakage-Test unvollständig"), ok: qsTr("Kein Leck") })[lt.verdict] || qsTr("Leakage-Test")
+                    // Without VPN the test shows the real address to a STUN server: the page says so before it starts.
+                    onClicked: { view.settingsRequested("leak"); if (view.st === "connected" && !lt.running) backend.runLeakTest() }
                 }
                 Chip {
                     visible: backend.account.demo === true

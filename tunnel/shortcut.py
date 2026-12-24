@@ -8,7 +8,7 @@ also shows up in System Settings → Shortcuts under "Advanced Client for Proton
 import logging
 
 from PySide6.QtCore import QObject, Signal, Slot
-from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+from PySide6.QtDBus import QDBusConnection
 from PySide6.QtGui import QKeySequence
 
 from .i18n import tr, N_
@@ -20,8 +20,8 @@ COMPONENT = "advanced-client-for-proton-vpn"
 ACTION = "toggle-vpn"
 SLOT_PRESSED = "1_on_pressed(QString,QString,qlonglong)"   # Qt SLOT() form
 FRIENDLY = ["Advanced Client for Proton VPN", N_("VPN verbinden oder trennen")]   # component, action
-# KGlobalAccel::SetShortcutFlag
-IS_DEFAULT, NO_AUTOLOADING = 1, 4
+# KGlobalAccelD::SetShortcutFlag; without SET_PRESENT KDE only stores the key
+SET_PRESENT, NO_AUTOLOADING, IS_DEFAULT = 2, 4, 8
 
 
 def key_text(combo: int) -> str:
@@ -36,11 +36,7 @@ class GlobalShortcut(QObject):
         self._component = component
         self._bus = QDBusConnection.sessionBus()
         self._connected_path = None
-        self._iface = QDBusInterface(SERVICE, "/kglobalaccel", "org.kde.KGlobalAccel", self._bus)
-
-    @property
-    def available(self) -> bool:
-        return self._iface.isValid()
+        self.available = True        # whether KDE's service answered the last register()
 
     def _action_id(self):
         return [self._component, ACTION, FRIENDLY[0], tr(FRIENDLY[1])]
@@ -55,36 +51,49 @@ class GlobalShortcut(QObject):
                               None, Gio.DBusCallFlags.NONE, 3000, None)
         return reply.unpack() if reply is not None else ()
 
-    def register(self, combo: int) -> bool:
-        """Registers the action with the given key combination. Returns False if taken or not possible."""
-        if not self.available:
-            return False
-        reply = self._iface.call("isGlobalShortcutAvailable", int(combo), self._component)
-        if reply.type() == QDBusMessage.ErrorMessage:
-            log.warning("kglobalaccel: %s", reply.errorMessage())
-            return False
-        if reply.arguments() and reply.arguments()[0] is False:
-            owners = self._iface.call("getGlobalShortcutsByKey", int(combo))
-            log.info("Shortcut already used: %s", owners.arguments())
-            return False
+    def register(self, combo: int, keep: bool = False):
+        """Registers the action with the given key combination. Returns the active one, or
+        None if it is taken or, with available False, KDE's service does not answer.
+
+        keep (for the start of the app): what KDE has stored for the action wins over combo,
+        because it may have been changed in System Settings; 0 means "no key" was chosen there."""
         from gi.repository import GLib
+        self.available = True
         try:
+            # KDE counts the app's own entry as an owner too, it stays when the app quits
+            owners = self._call("getGlobalShortcutsByKey", "(i)", int(combo))[0]
+            taken = any((o[2], o[0]) != (self._component, ACTION) for o in owners)
+            if taken and not keep:
+                log.info("Shortcut already used: %s", owners)
+                return None
             self._call("doRegister", "(as)", self._action_id())
+            path = self._call("getComponent", "(s)", self._component)[0]
             # first as default (so "reset to default" in KDE's settings restores it), then as active key
             self._call("setShortcut", "(asaiu)", self._action_id(), [int(combo)], IS_DEFAULT | NO_AUTOLOADING)
-            active = self._call("setShortcut", "(asaiu)", self._action_id(), [int(combo)], NO_AUTOLOADING)[0]
+            active = self._call("setShortcut", "(asaiu)", self._action_id(), [int(combo)],
+                                SET_PRESENT if keep else SET_PRESENT | NO_AUTOLOADING)[0]
         except GLib.Error as exc:
             log.warning("kglobalaccel: %s", exc.message)
-            return False
-        if int(combo) not in active:
+            self.available = False
+            return None
+        active = next((key for key in active if key), 0)
+        if active != combo and not (keep and (active or not taken)):
             log.info("kglobalaccel did not accept %s", key_text(combo))
-            return False
-        self._listen()
-        return True
+            return None
+        self._listen(path)
+        return active
+
+    def deactivate(self):
+        """For the end of the app: KDE keeps the key stored, but other programs get it again."""
+        if self._connected_path is None:
+            return
+        from gi.repository import GLib
+        try:
+            self._call("setInactive", "(as)", self._action_id())
+        except GLib.Error as exc:
+            log.warning("kglobalaccel: %s", exc.message)
 
     def unregister(self):
-        if not self.available:
-            return
         if self._connected_path:
             self._bus.disconnect(SERVICE, self._connected_path, "org.kde.kglobalaccel.Component",
                                  "globalShortcutPressed", self, SLOT_PRESSED)
@@ -95,12 +104,7 @@ class GlobalShortcut(QObject):
         except GLib.Error as exc:
             log.warning("kglobalaccel: %s", exc.message)
 
-    def _listen(self):
-        reply = self._iface.call("getComponent", self._component)
-        if reply.type() == QDBusMessage.ErrorMessage or not reply.arguments():
-            return
-        path = reply.arguments()[0]
-        path = path.path() if hasattr(path, "path") else str(path)
+    def _listen(self, path):
         if path == self._connected_path:
             return
         ok = self._bus.connect(SERVICE, path, "org.kde.kglobalaccel.Component", "globalShortcutPressed",

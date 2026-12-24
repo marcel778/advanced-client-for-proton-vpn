@@ -18,7 +18,7 @@ Row {
             color: busy.dotColor
             opacity: 0.3
             SequentialAnimation on opacity {
-                running: busy.visible
+                running: busy.visible && backend.windowShown
                 loops: Animation.Infinite
                 PauseAnimation { duration: index * 160 }
                 NumberAnimation { to: 1; duration: 260 }

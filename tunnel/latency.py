@@ -17,6 +17,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from .files import number, read_json, write_private
 from .history import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -78,16 +79,17 @@ class LatencyStore:
         if path is None:
             return
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("servers"), dict):
-                self.time = float(data.get("time") or 0)
-                self.network = str(data.get("network") or "")
-                self.servers = {str(k): (float(v) if isinstance(v, (int, float)) else None)
-                                for k, v in data["servers"].items()}
-                self.countries = {str(k): float(v) for k, v in (data.get("countries") or {}).items()
-                                  if isinstance(v, (int, float))}
-        except (OSError, ValueError, TypeError):
-            pass
+            data = read_json(path, dict) or {}
+        except ValueError as exc:
+            log.warning("Ping results have to be measured again: %s", exc)
+            return
+        servers, countries = data.get("servers"), data.get("countries")
+        when = number(data.get("time"), 0)
+        if isinstance(servers, dict) and isinstance(countries, dict) and 0 < when <= time.time():
+            self.time = float(when)
+            self.network = str(data.get("network") or "")
+            self.servers = {k: number(v) for k, v in servers.items()}
+            self.countries = {k: v for k, v in countries.items() if number(v) is not None}
 
     @property
     def fresh(self) -> bool:
@@ -112,12 +114,8 @@ class LatencyStore:
         if self._path is None:
             return
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"time": self.time, "network": self.network,
-                                       "servers": self.servers, "countries": self.countries}),
-                           encoding="utf-8")
-            tmp.replace(self._path)
+            write_private(self._path, json.dumps({"time": self.time, "network": self.network,
+                                                  "servers": self.servers, "countries": self.countries}))
         except OSError as exc:
             log.warning("Could not save the latency results: %s", exc)
 

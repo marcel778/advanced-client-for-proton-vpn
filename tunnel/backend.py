@@ -12,6 +12,7 @@ Services may call the update_* methods from any thread.
 import collections
 import json
 import logging
+import os
 import random
 import threading
 import time
@@ -21,15 +22,17 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Property, QThread, QTimer, Signal, Slot, Qt
 from PySide6.QtQml import QJSValue
 
-from . import desktop, diagnostics, i18n, leaktest, protocols, speedtest
+from . import __version__, desktop, diagnostics, i18n, leaktest, protocols, speedtest, wallet
 from .countries import country_name, sort_key
-from .automation import Automation
-from .config import DEFAULTS, SCRIPT_EVENTS, RULE_ACTIONS, AppConfig
-from .history import History
+from .automation import CONNECTING, Automation, Failed
+from .config import DEFAULTS, SCRIPT_EVENTS, RULE_ACTIONS, SHORTCUT_MODIFIERS, AppConfig, takes_letters
+from .history import History, booted_at
 from .i18n import tr, N_
 from .latency import LatencyStore, measure
+from .proton_service import SESSION_ENDED
+from .routes import DIVERTED_ADVICE
 from .shortcut import GlobalShortcut, key_text
-from .wifi import WifiWatcher
+from .wifi import WifiWatcher, needs_password
 
 log = logging.getLogger(__name__)
 
@@ -37,26 +40,41 @@ ASSETS = Path(__file__).parent / "assets"
 
 # Qt::KeyboardModifier values (Shift, Control, Alt, Meta). Written out because
 # PySide6's flag enums cannot be turned into int with int().
-MODIFIER_MASK = 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000
+SHIFT = 0x02000000
+MODIFIER_MASK = SHIFT | SHORTCUT_MODIFIERS
 
 DEFAULT_STATUS = {
     "state": "disconnected",       # disconnected | connecting | connected | disconnecting | error
     "server": "", "countryCode": "", "countryName": "", "city": "",
-    "ip": "", "load": -1, "protocol": "", "since": 0,
+    "ip": "",             # the one websites see, "" on Tor servers: there it changes all the time
+    "ipFromServer": False,        # still the one the VPN server names, a neighbour of it
+    "load": -1, "protocol": "", "since": 0,
     "lat": 0.0, "lon": 0.0, "entryCode": "", "entryName": "", "entryLat": 0.0, "entryLon": 0.0, "features": [], "forwardedPort": 0, "error": "",
     "errorSource": "",             # untranslated text of "error", to translate it again
+    "blocked": False,              # state "error": the internet is blocked now, which Proton also does with the kill switch off
+    "noNames": False,              # state "error": it is open, but Proton's IPv6 protection keeps names from being resolved
     # automatic reconnection: attempt number and time of the next attempt (epoch ms, 0 = none)
     "reconnectAttempt": 0, "reconnectAt": 0,
     # paused by the user: time of the automatic reconnection (epoch ms, 0 = not paused)
     "pausedUntil": 0,
+    "diverted": [],                # while connected: ranges of the internet that go past the tunnel
+    "staleDns": False,             # NetworkManager holds on to the name server of an ended tunnel: no name is found
 }
 
+NO_SPEED = {"running": False, "phase": "", "current": 0.0, "fraction": 0.0, "error": "",
+            "ping": 0.0, "down": 0.0, "up": 0.0}
+
 TRAFFIC_SAMPLES = 90       # seconds of throughput kept for the live graph
+SECOND_LOOK_MS = 120_000   # time to sign in on a hotspot's login page
 
 DEFAULT_ACCOUNT = {
-    "phase": "starting",           # starting | login | twofa | loading | ready | error
+    "phase": "starting",           # starting | login | twofa | loading | ready | leaving | error
     "name": "", "plan": "", "tier": 0, "busy": False, "loginError": "",
+    "securityKey": False,          # phase "twofa": the account has one, which this app cannot use
     "loadError": "",               # why startup failed (phase "error")
+    "keyringClosed": False,        # ... because the system keyring is locked or missing
+    "blocked": False,              # ... because the app's own kill switch keeps Proton unreachable
+    "plainSignIn": False,          # sign-ins from times without a keyring still lie in plain text files
     "homeIp": "", "homeCountry": "", "homeCountryCode": "", "homeIsp": "", "homeLat": 51.0, "homeLon": 10.0,
     "demo": False,
 }
@@ -68,6 +86,15 @@ def _from_js(value):
     return value.toVariant() if isinstance(value, QJSValue) else value
 
 
+def _free_name(name: str, own_id: str, items) -> str:
+    """name, or "name (2)" and so on if another entry has it: apvc and KRunner find entries by name."""
+    taken = {i["name"].casefold() for i in items if i["id"] != own_id}
+    free, n = name, 2
+    while free.casefold() in taken:
+        free, n = f"{name} ({n})", n + 1
+    return free
+
+
 class Backend(QObject):
     statusChanged = Signal()
     accountChanged = Signal()
@@ -76,18 +103,22 @@ class Backend(QObject):
     trafficChanged = Signal()
     favoritesChanged = Signal()
     appConfigChanged = Signal()
-    message = Signal(str, str)     # kind (info|warning|error), text
+    message = Signal(str, str)     # kind (info|restored|warning|error|wifi), text
     showWindowRequested = Signal()
+    quitQuestion = Signal()        # the kill switch blocks the internet: ask before quitting
+    quitRequested = Signal()
     statsChanged = Signal()
     wifiChanged = Signal()
     leakTestChanged = Signal()
     netshieldChanged = Signal()
     splitTunnelingChanged = Signal()
+    coverageChanged = Signal()     # emitted with every change of the status, too
     systemChanged = Signal()
     latencyChanged = Signal()
     speedTestChanged = Signal()
     logChanged = Signal()
     languageChanged = Signal()
+    windowShownChanged = Signal()
 
     _invoke = Signal(object)
 
@@ -97,18 +128,18 @@ class Backend(QObject):
         self._service = service
         self._config = config or AppConfig()
         self._history = history or History()
+        self._kept_files = [p for p in (self._config.rescue(), *self._history.damaged) if p is not None]
         self._latency = latency if latency is not None else LatencyStore()
         self._latency_state = {"running": False, "progress": 0.0, "error": ""}
         # measurements go stale after a day; checked each minute (a one-shot
         # timer would stand still while the computer sleeps)
-        self._latency_was_fresh = self._latency.fresh
+        self._ping_was = None      # (fresh, measured in this network), as last told to the window
         self._latency_age_timer = QTimer(self)
         self._latency_age_timer.setInterval(60_000)
-        self._latency_age_timer.timeout.connect(self._check_latency_age)
+        self._latency_age_timer.timeout.connect(self._check_ping_usable)
         self._latency_age_timer.start()
         self._latency_cancel = threading.Event()
-        self._speed = {"running": False, "phase": "", "current": 0.0, "fraction": 0.0, "error": "",
-                       "ping": 0.0, "down": 0.0, "up": 0.0}
+        self._speed = dict(NO_SPEED)
         self._speed_cancel = threading.Event()
         self._rates = collections.deque(maxlen=TRAFFIC_SAMPLES)
         self._log = diagnostics.handler()
@@ -119,18 +150,36 @@ class Backend(QObject):
         self._log_timer.start()
         self._log.listener = self._mark_log
         self._dbus = None
-        self._leak = {"running": False, "checks": [], "time": 0, "error": ""}
+        self._leak = {"running": False, "checks": [], "time": 0, "error": "", "verdict": ""}
         self._leak_gen = 0            # results of an older generation are stale
-        self._autoconnect_pending = False   # a connection the app started by itself is on its way
-        self._autoconnect_timer = QTimer(self)
-        self._autoconnect_timer.setSingleShot(True)
-        self._autoconnect_timer.setInterval(5000)
-        self._autoconnect_timer.timeout.connect(self._clear_autoconnect_pending)
+        self._unseen_timer = QTimer(self)   # see connect_pending
+        self._unseen_timer.setSingleShot(True)
+        self._unseen_timer.setInterval(5000)
         self._netshield = {"available": False, "error": "", "ads": 0, "trackers": 0, "malware": 0, "savedBytes": 0}
-        self._split = {"available": False, "enabled": False, "mode": "exclude", "apps": [], "ipRanges": []}
+        self._split = {"available": False, "enabled": False, "mode": "exclude", "apps": [],
+                       "appsByMode": {"exclude": [], "include": []}}
+        self._split_gen = 0           # answers to an older change are stale
+        self._split_told = True       # the hint about apps that are open already
+        for signal in (self.statusChanged, self.settingsChanged, self.splitTunnelingChanged):
+            signal.connect(self.coverageChanged)
         self._shortcut = None
         self._shortcut_error = ""
         self._wifi_acted = None       # SSID the WLAN protection already reacted to
+        self._wifi_warned = None      # SSID it warned about, perhaps before it could connect
+        self._start_told = False      # this start's failure was reported
+        # what asked for the current connection: "" the user, "auto" start-up, WLAN protection or a
+        # rule, "profile:ID"/"list:ID" a rule with this target, "rotation", "pause"
+        self._origin = ""
+        self._attempt = ""            # how it went so far: "" on its way, "failed", "up"
+        self._up_here = False         # there was a VPN connection since the network in use was joined
+        self._before = ("", "", False)     # these two and _ending, before the last order to connect
+        self._ending = False          # the last order was to disconnect, and the VPN is not off yet
+        self._unseen = False          # it was to connect, and the state does not show anything of it yet
+        self._window_shown = True
+        self._second_look = QTimer(self)
+        self._second_look.setSingleShot(True)
+        self._second_look.setInterval(SECOND_LOOK_MS)
+        self._second_look.timeout.connect(self._look_again)
         self._status = dict(DEFAULT_STATUS)
         self._account = dict(DEFAULT_ACCOUNT)
         self._countries = []
@@ -146,15 +195,16 @@ class Backend(QObject):
         self._traffic_timer.timeout.connect(self._sample_traffic)
 
         # refresh the statistics page now and then while a session runs
+        self._booted_at = booted_at()      # by the clock that status["since"] was read from
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(30000)
-        self._stats_timer.timeout.connect(self.statsChanged.emit)
+        self._stats_timer.timeout.connect(self._refresh_stats)
 
         self._wifi = WifiWatcher(self)
         self._wifi.changed.connect(self._on_wifi_changed)
-        self._last_network = None
-        self._last_ssid = ""
-        self._start_connect_waiting = False   # "connect on start" waits for the first network poll
+        self._last_wifi = ("", True)
+        self._start_connect_waiting = False   # "connect on start" waits for a usable network
+        self._lost_waiting = False            # ... and so does a connection lost before the start
         self.accountChanged.connect(self._check_wifi)
         self._automation = Automation(self, self)
 
@@ -164,11 +214,16 @@ class Backend(QObject):
         """WiFi watcher and global shortcut; not used by the screenshot tool."""
         self._wifi.start()
         if shortcut and self._config.get("shortcutEnabled"):
-            self._apply_shortcut()
+            self._apply_shortcut(keep=True)
         from .dbus_api import DBusApi
         self._dbus = DBusApi(self)
         self._dbus.start()
-        desktop.refresh_installed()
+        if not self._account["demo"]:
+            desktop.refresh_installed()
+        if self._kept_files:
+            self.notify(tr("Gespeicherte Daten der App waren beschädigt. Was nicht lesbar war, beginnt neu. "
+                           "Die alte Datei liegt hier: {path}", path=", ".join(map(str, self._kept_files))), "warning")
+            self._kept_files = []
 
     # ---------- thread helpers ----------
     def _on_gui_thread(self) -> bool:
@@ -186,14 +241,20 @@ class Backend(QObject):
         fn()
 
     # ---------- updates from services (thread-safe) ----------
-    def update_status(self, **values):
+    def update_status(self, *, resumed=False, ahead=False, **values):
+        """resumed: the connection was up before: the app was started again, or a change of server came to nothing.
+        ahead: Proton has not begun with it yet, what comes next may still be about the connection before."""
         if "error" in values and "errorSource" not in values:
             values["errorSource"] = ""     # a text without source is not translated again
         def apply():
             old = self._status
             before = self._status["state"]
+            ordered = self._unseen or self._ending
+            start = 0.0        # of a session that goes on
             if values.get("state") == "connected" and before != "connected" and not values.get("since"):
-                values["since"] = int(time.time() * 1000)
+                start = self._history.resume(values.get("server", "")) if resumed else 0.0
+                values["since"] = int((start or time.time()) * 1000)
+                self._booted_at = booted_at()
             if values.get("state") in ("disconnected", "error"):
                 values.setdefault("since", 0)
             self._status = {**self._status, **values}
@@ -201,7 +262,8 @@ class Backend(QObject):
             if after == "connected" and (before != "connected" or values.get("server")
                                          and values["server"] != self._history_server):
                 st = self._status
-                self._history.begin(st["server"], st["countryCode"], st["countryName"], st["protocol"])
+                if not start:
+                    self._history.begin(st["server"], st["countryCode"], st["countryName"], st["protocol"])
                 self._history_server = st["server"]
                 self._stats_timer.start()
                 self.statsChanged.emit()
@@ -213,16 +275,24 @@ class Backend(QObject):
                 self._netshield = {**self._netshield, "available": False, "ads": 0, "trackers": 0,
                                    "malware": 0, "savedBytes": 0}
                 self.netshieldChanged.emit()
-            if "state" in values:
-                self._autoconnect_pending = False
-                self._autoconnect_timer.stop()
-            if (after == "connected") != (before == "connected") and (self._leak["checks"] or self._leak["running"]):
-                # results (also those of a test still running) describe the
-                # previous state; don't show them as current
-                self._leak_gen += 1
-                self._leak = {"running": False, "checks": [], "time": 0, "error": ""}
-                self.leakTestChanged.emit()
-            if after in ("disconnected", "error") and before not in ("disconnected", "error"):
+            if values.get("state") == "connecting" and not ahead:      # else it may be about the time before
+                self._unseen = self._start_connect_waiting = self._lost_waiting = False
+            if values.get("state") == "connected":      # also if a change of server was refused
+                # not the end of _ending: the report may be older than the order to disconnect
+                self._attempt, self._up_here = "up", True
+            elif after == "error" and before != "error" and self._attempt != "up":
+                self._attempt = "failed"
+            elif values.get("state") == "disconnected":
+                self._ending = False
+            if after != before or self._status["diverted"] != old["diverted"]:
+                self._drop_leak_results()
+            if after == "connected" and self._status["diverted"] and not old["diverted"]:
+                self.notify(tr("Nicht vollständig geschützt") + ". " + tr(DIVERTED_ADVICE), "warning")
+            if after != before or self._status["server"] != old["server"]:
+                self._end_measurements()
+            if (after in ("disconnected", "error") and before not in ("disconnected", "error")
+                    or before == "disconnecting" and after != before
+                    or ordered and not (self._unseen or self._ending)):      # what came of the order is known now
                 QTimer.singleShot(0, self._check_wifi)
             if self._status["state"] == "connected":
                 if not self._traffic_timer.isActive():
@@ -239,21 +309,104 @@ class Backend(QObject):
             if after != before:
                 log.info("State %s -> %s %s", before, after, self._status.get("server", ""))
             self.statusChanged.emit()
-            self._automation.on_status(old, self._status)
-            if self._dbus is not None and (after != before or values.get("server") or "pausedUntil" in values):
+            self._automation.on_status(old, self._status, resumed=bool(start))
+            self._tell_split_tunneling(before)
+            if self._dbus is not None and (after != before or values.get("server") or {"pausedUntil", "diverted", "ip"} & values.keys()):
                 self._dbus.status_changed()
         self.post(apply)
 
+    def connection_failed(self, reason: str, advise=True):
+        """There is no VPN, and the app does not try again by itself. advise: reason does not say what to do."""
+        def apply():
+            if self._origin and self._attempt != "up":
+                text = tr("Das VPN konnte nicht von selbst verbinden. {error}", error=reason)
+            else:
+                text = tr("Keine VPN-Verbindung: {reason}", reason=reason)
+            if advise:
+                text += " " + tr("Verbinde neu oder trenne.")
+            self.notify(text, "error")
+        self.post(apply)
+
+    def connect_refused(self, disconnect_first=False):
+        """Nothing came of the last wish to connect; what was there before goes on.
+        disconnect_first: it would have worked without a connection."""
+        def apply():
+            if disconnect_first:
+                self._automation.rule_refused(self._origin)
+            self._origin, self._attempt, ending = self._before
+            self._ending = ending and self._status["state"] != "disconnected"
+            self._unseen = False
+            self.statusChanged.emit()                   # the question before quitting depends on it
+            QTimer.singleShot(0, self._check_wifi)      # these have waited for this
+            QTimer.singleShot(0, self._finish_start)
+        self.post(apply)
+
+    def _tell_split_tunneling(self, before=""):
+        """Once for every connection made from "disconnected": Proton's service follows the
+        programs from there on, also through a change of server and a drop. And when the kill
+        switch goes off: only then does split tunneling begin to work."""
+        if before == "disconnected" and self._account["phase"] == "ready":      # not one found at the start
+            self._split_told = False
+        if self.split_in_use and not self._split_told:
+            self._split_told = True
+            self.notify(tr("Split Tunneling ist aktiv. Starte die gewählten Apps neu, falls sie schon offen waren."))
+
+    def _drop_leak_results(self):
+        """Something changed that the leak test depends on: results (also those of a
+        test still running) describe the time before; don't show them as current."""
+        if self._leak["checks"] or self._leak["running"] or self._leak["error"]:
+            self._leak_gen += 1
+            self._leak = {"running": False, "checks": [], "time": 0, "error": "", "verdict": ""}
+            self.leakTestChanged.emit()
+
     def update_account(self, **values):
         def apply():
+            before = self._account["phase"]
             self._account = {**self._account, **values}
+            after = self._account["phase"]
+            if after == "ready" and before != "ready":
+                self._start_told = False
+                self._automation.restore_pause()
+            elif after in ("login", "error") and before in ("starting", "loading"):
+                self._tell_failed_start(after)
+            if after == "login":
+                # after the next sign-in all begins anew, as after a start of the app
+                self._automation.drop_pause()
+                self._automation.network_changed()
+                self._wifi_acted, self._unseen = None, False
             self.accountChanged.emit()
         self.post(apply)
 
-    def fail_start(self, exc_or_text):
-        """Startup or loading failed: the waiting page offers to retry or to log out."""
-        text = exc_or_text if isinstance(exc_or_text, str) else _describe_error(exc_or_text)
-        self.update_account(phase="error", busy=False, loadError=text)
+    def session_ended(self):
+        """Proton has ended the sign-in: until the next one the VPN cannot connect, so a pause is over."""
+        def apply():
+            self._automation.drop_pause()
+            self.error(tr(SESSION_ENDED))
+        self.post(apply)
+
+    def _tell_failed_start(self, phase):
+        """The user relies on the app to connect by itself, and it cannot: said once
+        per start, not at every new try. A closed keyring is always said: only the user
+        can open it, and a VPN left on by the last run has nobody to look after it."""
+        relied_on = (self._config.get("connectOnStart") or self._config.get("wifiMode") == "connect"
+                     or self._config.get("pause")
+                     or any(r["action"] in CONNECTING for r in self._config.get("networkRules")))
+        if self._account["keyringClosed"] and phase == "error":
+            if not self._start_told:
+                self._start_told = True
+                self.notify(tr("Die App konnte nicht starten.") + " " + self._account["loadError"], "error")
+        elif relied_on and not self._start_told and not self._service.tunnel_exists():
+            self._start_told = True
+            self.notify(tr("Du bist nicht angemeldet, das VPN ist aus.") if phase == "login"
+                        else tr("Die App konnte nicht starten, das VPN ist aus."), "warning")
+
+    def fail_start(self, exc_or_text, blocked=False):
+        """Startup or loading failed: the waiting page offers to retry or to log out.
+        blocked: the kill switch keeps Proton unreachable."""
+        is_text = isinstance(exc_or_text, str)
+        self.update_account(phase="error", busy=False, blocked=blocked,
+                            loadError=exc_or_text if is_text else _describe_error(exc_or_text),
+                            keyringClosed=not is_text and wallet.is_closed(exc_or_text))
 
     def update_countries(self, countries: list):
         def apply():
@@ -269,8 +422,21 @@ class Backend(QObject):
             if new.get("protocols"):
                 # services may have built the list before the language was set
                 new["protocols"] = protocols.relabel(new["protocols"])
-            self._settings = {**self._settings, **new}
+            if "killSwitch" in new:
+                new.setdefault("killSwitchInForce", new["killSwitch"])
+            old, self._settings = self._settings, {**self._settings, **new}
             self.settingsChanged.emit()
+            if self._settings.get("killSwitch") != old.get("killSwitch"):
+                self._drop_leak_results()
+                if not self._settings.get("killSwitch") and self._automation.try_refused_rule():
+                    self._check_wifi()
+            if self._settings.get("killSwitchInForce") != old.get("killSwitchInForce"):
+                self._drop_leak_results()
+                if old.get("killSwitchInForce") and not self._settings["killSwitchInForce"]:
+                    self._split_told = False
+                    self._tell_split_tunneling()
+                if self._dbus is not None and self._status["state"] == "connected":
+                    self._dbus.status_changed()      # its "coverage" may be another one now
         self.post(apply)
 
     @property
@@ -281,8 +447,10 @@ class Backend(QObject):
     def update_leak_test(self, checks: list, error: str = "", token=None):
         def apply():
             if token is not None and token != self._leak_gen:
-                return     # the connection changed while the test ran
-            self._leak = {"running": False, "checks": checks, "time": int(time.time() * 1000), "error": error}
+                return     # the connection or a setting changed while the test ran
+            diagnostics.note_interfaces()      # the results may name them, a report may come later
+            self._leak = {"running": False, "checks": checks, "time": int(time.time() * 1000), "error": error,
+                          "verdict": leaktest.verdict(checks)}
             self.leakTestChanged.emit()
         self.post(apply)
 
@@ -292,10 +460,19 @@ class Backend(QObject):
             self.netshieldChanged.emit()
         self.post(apply)
 
-    def update_split_tunneling(self, values: dict):
+    @property
+    def split_generation(self) -> int:
+        """Services read this when a change starts and pass it back with the values that were saved."""
+        return self._split_gen
+
+    def update_split_tunneling(self, values: dict, token=None):
         def apply():
-            self._split = {**self._split, **values}
+            if token is not None and token != self._split_gen:
+                return     # changed again meanwhile: the page shows that already
+            old, self._split = self._split, {**self._split, **values}
             self.splitTunnelingChanged.emit()
+            if self._split != old:
+                self._drop_leak_results()
         self.post(apply)
 
     def notify(self, text: str, kind: str = "info"):
@@ -359,13 +536,22 @@ class Backend(QObject):
             self._status = {**self._status, "error": tr(self._status["errorSource"])}
         if self._account.get("homeCountryCode"):
             self._account = {**self._account, "homeCountry": country_name(self._account["homeCountryCode"])}
-            self.accountChanged.emit()
         if self._status.get("protocolId"):
             self._status = {**self._status, "protocol": protocols.label(self._status["protocolId"],
                                                                         self._status.get("protocol", ""))}
         if self._settings.get("protocols"):
             self._settings = {**self._settings, "protocols": protocols.relabel(self._settings["protocols"])}
             self.settingsChanged.emit()
+        # finished texts: gone until the next test or try says it in the new language
+        self._drop_leak_results()
+        self._speed = {**self._speed, "error": ""}
+        self._latency_state = {**self._latency_state, "error": ""}
+        self._netshield = {**self._netshield, "error": ""}
+        self._account = {**self._account, "loginError": ""}
+        self._shortcut_error = ""
+        for changed in (self.accountChanged, self.speedTestChanged, self.latencyChanged, self.netshieldChanged,
+                        self.systemChanged):
+            changed.emit()
         self.languageChanged.emit()      # the app retranslates QML and the tray
         self.countriesChanged.emit()
         self.statusChanged.emit()
@@ -383,7 +569,7 @@ class Backend(QObject):
 
     def _get_wifi(self):
         ssid, security = self._wifi.ssid, self._wifi.security
-        trusted = ssid in (self._config.get("trustedNetworks") or [])
+        trusted = self._wifi_is_trusted()
         network = self._wifi.network or {}
         rule = self._automation.rule_for(self._wifi.network)
         return {"ssid": ssid, "security": security, "open": bool(ssid) and not security,
@@ -395,9 +581,10 @@ class Backend(QObject):
 
     def _get_latency(self):
         store = self._latency
-        self._latency_was_fresh = store.fresh
-        return {**self._latency_state, "time": int(store.time * 1000), "fresh": store.fresh,
-                "network": store.network, "countries": store.countries,
+        self._ping_was = fresh, here = store.fresh, self._in_network(store.network)
+        return {**self._latency_state, "time": int(store.time * 1000), "fresh": fresh and here,
+                "elsewhere": not here, "network": store.network,
+                "countries": store.countries,
                 "servers": {k: v for k, v in store.servers.items() if v is not None},
                 "measured": len(store.servers), "answered": sum(v is not None for v in store.servers.values())}
 
@@ -416,6 +603,22 @@ class Backend(QObject):
     def _get_split(self):
         return self._split
 
+    @property
+    def split_in_use(self) -> str:
+        """The mode in which split tunneling has an effect right now, "" if it has none."""
+        active = self._status["state"] == "connected" and leaktest.split_active(
+            self._split, self._settings.get("killSwitchInForce", 0), self._status.get("protocolId", ""))
+        return self._split["mode"] if active else ""
+
+    def _get_coverage(self):
+        """How much of the traffic the VPN protects now: "" (no VPN), "diverted" (the network leads a part past
+        it), "chosen" (split tunneling "only these apps") or "full". Everything that shows a state goes by this."""
+        if self._status["state"] != "connected":
+            return ""
+        if self._status["diverted"]:
+            return "diverted"
+        return "chosen" if self.split_in_use == "include" else "full"
+
     def _get_system(self):
         combo = self._config.get("shortcut")
         return {
@@ -428,9 +631,17 @@ class Backend(QObject):
             "krunner": desktop.is_enabled("krunner"),
             "cli": desktop.is_enabled("cli"),
             "cliPath": str(desktop.cli_link()),
-            "cliScript": str(desktop.CLI_SCRIPT),
+            "cliInPath": str(desktop.cli_link().parent) in os.environ.get("PATH", "").split(os.pathsep),
             "dbus": bool(self._dbus is not None and self._dbus.owned),
         }
+
+    def _get_window_shown(self):
+        return self._window_shown
+
+    def set_window_shown(self, shown: bool):
+        if shown != self._window_shown:
+            self._window_shown = shown
+            self.windowShownChanged.emit()
 
     def config_value(self, key):
         """For services (any thread): a value of the app's own settings."""
@@ -444,6 +655,7 @@ class Backend(QObject):
     favorites = Property("QVariantList", _get_favorites, notify=favoritesChanged)
     appConfig = Property("QVariantMap", _get_app_config, notify=appConfigChanged)
     languages = Property("QVariantList", _get_languages, constant=True)
+    version = Property(str, lambda self: __version__, constant=True)
     language = Property(str, _get_language, notify=languageChanged)
     profiles = Property("QVariantList", _get_profiles, notify=appConfigChanged)
     stats = Property("QVariantMap", _get_stats, notify=statsChanged)
@@ -451,11 +663,14 @@ class Backend(QObject):
     leakTest = Property("QVariantMap", _get_leak, notify=leakTestChanged)
     netshield = Property("QVariantMap", _get_netshield, notify=netshieldChanged)
     splitTunneling = Property("QVariantMap", _get_split, notify=splitTunnelingChanged)
+    coverage = Property(str, _get_coverage, notify=coverageChanged)
     system = Property("QVariantMap", _get_system, notify=systemChanged)
     serverLists = Property("QVariantList", _get_server_lists, notify=appConfigChanged)
     latency = Property("QVariantMap", _get_latency, notify=latencyChanged)
     speedTest = Property("QVariantMap", _get_speed, notify=speedTestChanged)
     trafficHistory = Property("QVariantList", _get_rates, notify=trafficChanged)
+    # False while the window is hidden, minimised or on another desktop: endless animations rest then
+    windowShown = Property(bool, _get_window_shown, notify=windowShownChanged)
 
     # ---------- map data ----------
     def _load_world(self):
@@ -491,9 +706,22 @@ class Backend(QObject):
         from .countries import iso_code
         return self._load_world()["countries"].get(iso_code(code), "") if code else ""
 
+    @Slot(str, result=str)
+    def countryName(self, code):
+        """Also for a country that is not in the server list (any more)."""
+        return country_name(code)
+
+    @Slot(str, result=str)
+    def protocolName(self, protocol_id):
+        """Also for a protocol that is not available (any more)."""
+        return protocols.label(protocol_id)
+
     # ---------- actions from QML ----------
     @Slot(str, str)
     def login(self, username, password):
+        # a sign-in replaces Proton's running session: only from the sign-in page
+        if self._account["phase"] != "login":
+            return
         if not username.strip() or not password:
             self.update_account(loginError=tr("Gib Benutzername und Passwort ein."))
             return
@@ -502,6 +730,8 @@ class Backend(QObject):
 
     @Slot(str)
     def submitTwoFactor(self, code):
+        if self._account["phase"] != "twofa":
+            return
         code = code.strip().replace(" ", "")
         if not code:
             self.update_account(loginError=tr("Gib den Code aus deiner Authenticator-App ein."))
@@ -511,7 +741,27 @@ class Backend(QObject):
 
     @Slot()
     def cancelLogin(self):
-        self.update_account(phase="login", busy=False, loginError="")
+        """Clears the error, or goes back from the page for the code."""
+        half_way = self._account["phase"] == "twofa"
+        self.update_account(phase="login", busy=half_way, loginError="")
+        if half_way:
+            self._service.cancel_login()     # the form is free again when Proton has ended that sign-in
+
+    @Slot()
+    def deletePlainSignIn(self):
+        try:
+            for path in wallet.plain_files():
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.error(tr("Die alte Anmeldung ließ sich nicht löschen: {error}", error=exc.strerror or exc))
+        else:
+            self.notify(tr("Die unverschlüsselte Anmeldung ist gelöscht."))
+        self.update_account(plainSignIn=False)
+
+    @Slot()
+    def keepPlainSignIn(self):
+        self._config.set("keepPlainSignIn", True)
+        self.update_account(plainSignIn=False)
 
     @Slot()
     def logout(self):
@@ -540,17 +790,98 @@ class Backend(QObject):
         return False
 
     def _user_disconnect(self):
-        # A deliberate disconnect: the WLAN protection must not connect again right away.
+        # Behind a login page this is how to reach it: the attempt of the app has failed or gets no answer.
+        no_answer = self._status["state"] in ("connecting", "error") or self.connect_pending
+        by_app = self._origin and self._attempt == "failed" or not self._up_here and not self._automation.users_choice
+        if no_answer and by_app and self._vpn_wanted_here():
+            self._second_look.start()
+            self.notify(tr("Die App prüft dieses Netz in etwa zwei Minuten noch einmal."))
+        self.disconnect_for_pause()
+
+    def stay_disconnected(self):
+        """The user wants no VPN here: rules and WLAN protection must not connect again."""
         self._wifi_acted = self._wifi.ssid
+        self._automation.user_disconnected()
+        self._start_connect_waiting = self._lost_waiting = False
+
+    def disconnect_by_rule(self):
+        """Not the user's decision: without the rule the WLAN protection may act here."""
+        self._origin, self._ending, self._unseen = "", True, False
         self._service.disconnect()
 
+    def _vpn_wanted_here(self) -> bool:
+        """Whether a rule or the WLAN protection reacts to the current network without VPN."""
+        rule = self._automation.rule_for(self._wifi.network)
+        if rule is not None:
+            return rule["action"] in CONNECTING
+        return self._config.get("wifiMode") != "off" and self._wifi_is_risky()
+
+    def _look_again(self):
+        if self._status["state"] == "disconnected" and not self._automation.paused:
+            self._automation.network_changed()
+            self._forget_wifi()
+            self._check_wifi()
+
+    def store_pause(self, pause: dict):
+        self._config.set("pause", pause)
+
     def disconnect_for_pause(self):
-        self._user_disconnect()
+        """The user's decision, but the app connects again after the pause and needs no second look."""
+        self.stay_disconnected()
+        self.disconnect_by_rule()
+
+    def _connect(self, connect, *args, origin=""):
+        """Every wish to connect goes through here. connect: the service's method;
+        origin: see __init__. Without a user watching, a failure is tried again."""
+        self._second_look.stop()
+        self._before = (self._origin, self._attempt, self._ending)
+        self._origin, self._attempt, self._ending, self._unseen = origin, "", False, True
+        self._unseen_timer.start()
+        if not origin:
+            self._automation.user_connected()
+        connect(*args)
+        if origin:
+            self._service.keep_trying()
+
+    @property
+    def origin(self) -> str:
+        return self._origin
+
+    @property
+    def ending(self) -> bool:
+        """The VPN is to go off, or on its way there; the state on the screen may not know of it yet."""
+        return self._ending
+
+    @property
+    def connect_pending(self) -> bool:
+        """The last order was to connect, and the state does not show it yet: it comes from the
+        service's thread. Only for a while, as not every order that fails reports a state."""
+        return self._unseen and self._unseen_timer.isActive()
+
+    @property
+    def auto_connecting(self) -> bool:
+        """The app started connecting for a network and has not got through yet."""
+        return (self._origin not in ("", "pause", "rotation") and self._attempt != "up"
+                and (self._status["state"] in ("connecting", "error") or self.connect_pending))
+
+    @property
+    def network(self):
+        """The network in use, see WifiWatcher.network."""
+        return self._wifi.network
+
+    @property
+    def signed_in(self) -> bool:
+        """Not whenever the app is ready: Proton may have ended the sign-in."""
+        return self._service.signed_in()
+
+    @property
+    def online(self) -> bool:
+        return self._wifi.online
 
     def _ranked(self, entries) -> str:
         """With "Fastest by measured ping" and fresh measurements: the best
         server by ping plus load, else "" (Proton's own choice is used)."""
-        if self._config.get("fastestBy") != "latency" or not self._latency.fresh:
+        if self._config.get("fastestBy") != "latency" or not self._ping_usable():
             return ""
         try:
             best = self._latency.best(self._service.candidates(entries))
@@ -559,10 +890,11 @@ class Backend(QObject):
             return ""
         return best["name"] if best else ""
 
-    def pick_server(self, entries, exclude="", secure_core=False, feature="", spread=False) -> str:
+    def pick_server(self, entries, exclude="", secure_core=False, feature="", used=None) -> str:
         """Best server for entries (country codes and server names; [] = all):
         by ping plus load when measured and wanted, else by Proton's score.
-        spread: one of the three best, so repeated picks differ."""
+        used: the servers of the last picks, the latest at the end. Then it is one of
+        the ten best others by score (only three per country are ever measured)."""
         try:
             cands = [c for c in self._service.candidates(entries, feature, secure_core) if c["name"] != exclude]
         except Exception as exc:  # pylint: disable=broad-except
@@ -573,12 +905,17 @@ class Backend(QObject):
         from .latency import rank
         servers = self._latency.servers
         measured = [c for c in cands if servers.get(c["name"]) is not None]
-        if (self._config.get("fastestBy") == "latency" and self._latency.fresh and measured
-                and not secure_core):
+        if (self._config.get("fastestBy") == "latency" and self._ping_usable() and measured
+                and not secure_core and used is None):
             ordered = sorted(measured, key=lambda c: rank(servers[c["name"]], c.get("load", 0)))
         else:
             ordered = sorted(cands, key=lambda c: c.get("score", c.get("load", 0)))
-        return (random.choice(ordered[:3]) if spread else ordered[0])["name"]
+        if used is None:
+            return ordered[0]["name"]
+        fresh = [c for c in ordered if c["name"] not in used]
+        if fresh:
+            return random.choice(fresh[:10])["name"]
+        return min(ordered, key=lambda c: used.index(c["name"]))["name"]      # the one longest ago
 
     def server_usable(self, name) -> bool:
         try:
@@ -594,38 +931,39 @@ class Backend(QObject):
     def showMessage(self, text):
         self.notify(text)
 
-    def connect_server_quietly(self, name):
+    def connect_server_quietly(self, name, *, origin=""):
         if self._account["phase"] == "ready":
-            self._service.connect_server(name)
+            self._connect(self._service.connect_server, name, origin=origin)
 
     @Slot()
-    def quickConnect(self):
+    def quickConnect(self, *, origin=""):
         if self._vpn_ready():
             name = self._ranked([])
             if name:
-                self._service.connect_server(name)
+                self._connect(self._service.connect_server, name, origin=origin)
             else:
-                self._service.connect_fastest()
+                self._connect(self._service.connect_fastest, origin=origin)
 
     @Slot(str)
-    def connectCountry(self, code):
+    def connectCountry(self, code, *, origin=""):
         if self._vpn_ready():
             name = self._ranked([code])
             if name:
-                self._service.connect_server(name)
+                self._connect(self._service.connect_server, name, origin=origin)
             else:
-                self._service.connect_country(code)
+                self._connect(self._service.connect_country, code, origin=origin)
 
     @Slot(str)
-    def connectServer(self, name):
+    def connectServer(self, name, *, origin=""):
         if self._vpn_ready():
-            self._service.connect_server(name)
+            self._connect(self._service.connect_server, name, origin=origin)
 
     @Slot()
     def disconnect(self):
-        if self._automation.paused and self._status["state"] == "disconnected":
+        if self._automation.paused:
             self._automation.end_pause()
-            return
+            if self._status["state"] == "disconnected" and not self.connect_pending:
+                return              # else the VPN is not off yet, or a connection was ordered
         if self._vpn_ready():
             self._user_disconnect()
 
@@ -635,7 +973,7 @@ class Backend(QObject):
         if not self._vpn_ready():
             return
         if self._automation.paused and self._status["state"] == "disconnected":
-            self._automation.resume()        # back to the paused server, not the fastest one
+            self.resume()        # back to the paused server, not the fastest one
         elif self._status["state"] in ("connected", "connecting"):
             self._user_disconnect()
         elif self._status["state"] == "error" and self._status.get("reconnectAt"):
@@ -647,22 +985,23 @@ class Backend(QObject):
     def connectBest(self, code, feature, secure_core):
         """Fastest server with a feature (p2p, streaming, tor or ""), optionally Secure Core."""
         if self._vpn_ready():
-            self._service.connect_best(code, feature, secure_core)
+            self._connect(self._service.connect_best, code, feature, secure_core)
 
     # ---------- profiles ----------
     @Slot(str)
-    def connectProfile(self, profile_id):
+    def connectProfile(self, profile_id, *, origin=""):
         profile = next((p for p in self._get_profiles() if p.get("id") == profile_id), None)
         if profile is None or not self._vpn_ready():
             return
-        self._service.connect_profile(dict(profile))
+        self._connect(self._service.connect_profile, dict(profile), origin=origin)
 
     @Slot("QVariantMap")
     def saveProfile(self, profile):
         profile = dict(profile)
         if not profile.get("id"):
             profile["id"] = uuid.uuid4().hex[:8]
-        profile["name"] = (profile.get("name") or "").strip() or tr("Neues Profil")
+        profile["name"] = _free_name((profile.get("name") or "").strip() or tr("Neues Profil"),
+                                     profile["id"], self.profiles)
         # a built-in profile comes with its name translated: keep the source name,
         # so it stays translated in other languages
         source = next((p["name"] for p in DEFAULTS["profiles"] if p.get("id") == profile["id"]), None)
@@ -673,13 +1012,9 @@ class Backend(QObject):
 
     @Slot(str)
     def deleteProfile(self, profile_id):
+        name = next((p["name"] for p in self._get_profiles() if p["id"] == profile_id), "")
         self._config.delete_profile(profile_id)
-        rules = self._config.get("networkRules") or []
-        kept = [r for r in rules if not (r.get("action") == "profile" and r.get("target") == profile_id)]
-        if len(kept) != len(rules):
-            self._config.set("networkRules", kept)
-            self.wifiChanged.emit()
-        self.appConfigChanged.emit()
+        self._release_rules("profile", profile_id, name)
 
     # ---------- split tunneling ----------
     @Slot("QVariantMap")
@@ -687,31 +1022,38 @@ class Backend(QObject):
         if self._account["phase"] != "ready":
             return
         values = dict(values)
-        if "ipRanges" in values:
-            values["ipRanges"] = [r.strip() for r in values["ipRanges"] if r.strip()]
-        self._split = {**self._split, **values}
-        self.splitTunnelingChanged.emit()
+        if "mode" in values:
+            # each mode has its own apps, and the next click builds on what is shown
+            shown = {**values, "apps": self._split["appsByMode"][values["mode"]]}
+        elif "apps" in values:
+            values["mode"] = self._split["mode"]      # also if saving the change of mode failed
+            shown = {**values, "appsByMode": {**self._split["appsByMode"], values["mode"]: values["apps"]}}
+        else:
+            shown = values
+        self._split_gen += 1
+        self.update_split_tunneling(shown)
         self._service.save_split_tunneling(values)
 
     @Slot(str, result=str)
-    def checkIpRange(self, text):
-        """Returns an error text, or "" if text is a valid IPv4/IPv6 address or network."""
+    def checkDnsServer(self, text):
+        """Returns an error text, or "" if text is an address a DNS server in the VPN can have."""
         import ipaddress
         try:
-            ipaddress.ip_network(text.strip(), strict=False)
-            return ""
+            ip = ipaddress.ip_address(text.strip())
         except ValueError:
-            return tr("Keine gültige Adresse. Beispiel: 192.168.1.0/24")
+            return tr("Keine gültige IP-Adresse. Beispiel: 9.9.9.9")
+        # with a suffix like %eth0 Proton cannot even set up the tunnel
+        if (getattr(ip, "scope_id", None) or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+                or str(ip) == "255.255.255.255"):
+            return tr("Diese Adresse funktioniert nicht als DNS-Server im VPN. Beispiel: 9.9.9.9")
+        return ""
 
     @Slot(str, result=str)
-    def checkDnsServer(self, text):
-        """Returns an error text, or "" if text is a single IPv4/IPv6 address."""
-        import ipaddress
-        try:
-            ipaddress.ip_address(text.strip())
-            return ""
-        except ValueError:
-            return tr("Keine gültige IP-Adresse. Beispiel: 9.9.9.9 oder 2620:fe::fe")
+    def dnsServerHint(self, server):
+        """What is wrong with a DNS server of the list, "" if nothing is."""
+        if self.checkDnsServer(server):
+            return tr("Funktioniert nicht im VPN")
+        return tr("Liegt in deinem Heimnetz und ist durch das VPN nicht erreichbar") if leaktest.at_home(server) else ""
 
     @Slot(result="QVariantList")
     def installedApps(self):
@@ -729,6 +1071,7 @@ class Backend(QObject):
             return
         self._leak_gen += 1
         self._leak = {**self._leak, "running": True, "error": ""}
+        diagnostics.note_interfaces()          # one may go while the test runs
         self.leakTestChanged.emit()
         self._service.run_leak_test()
 
@@ -742,20 +1085,36 @@ class Backend(QObject):
     # ---------- history ----------
     @Slot()
     def clearHistory(self):
-        running = self._status["state"] == "connected"
-        self._history.clear()
-        if running:
-            st = self._status
-            self._history.begin(st["server"], st["countryCode"], st["countryName"], st["protocol"])
+        st = self._status
+        running = st["state"] == "connected"
+        try:
+            self._history.clear()
+            cleared = True
+            if running:
+                self._history.begin(st["server"], st["countryCode"], st["countryName"], st["protocol"])
+        except OSError as exc:
+            log.warning("Could not delete the history: %s", exc)
+            cleared = False
+        # the running connection starts the new history, so its country stays too
+        cleared = self._config.set("recents", [st["countryCode"]] if running and st["countryCode"] else []) and cleared
+        if not cleared:
+            self.error(tr("Der Verlauf konnte nicht ganz gelöscht werden. "
+                          "Ist die Festplatte voll oder schreibgeschützt?"))
+        self.appConfigChanged.emit()
         self.statsChanged.emit()
         self.speedTestChanged.emit()     # the speed test results are gone too
 
     # ---------- WLAN protection ----------
-    def _wifi_is_risky(self) -> bool:
+    def _wifi_is_trusted(self) -> bool:
+        """Trust in a protected network does not cover an open one with the same name."""
         ssid = self._wifi.ssid
-        if not ssid or ssid in (self._config.get("trustedNetworks") or []):
+        return (ssid in self._config.get("trustedNetworks")
+                and (needs_password(self._wifi.security) or ssid in self._config.get("trustedOpen")))
+
+    def _wifi_is_risky(self) -> bool:
+        if not self._wifi.ssid or self._wifi_is_trusted():
             return False
-        if not self._wifi.security:
+        if not needs_password(self._wifi.security):
             return True
         return self._config.get("wifiScope") == "untrusted"
 
@@ -764,41 +1123,66 @@ class Backend(QObject):
 
     def _on_wifi_changed(self):
         network = self._wifi.network
-        key = (network or {}).get("kind"), (network or {}).get("name")
-        if key != self._last_network:
-            self._last_network = key
-            self._automation.network_changed()
-            log.info("Network now: %s", key[0] or "none")
+        if self._automation.joined(network):
+            self._second_look.stop()
+            self._up_here = False
+            self._drop_leak_results()
+            log.info("Network now: %s", network["kind"] if network else "none")
         # a deliberate disconnect holds for this WLAN; only another WLAN (or none)
         # lets the WLAN protection act again
-        if self._wifi.ssid != self._last_ssid:
-            self._last_ssid = self._wifi.ssid
-            self._wifi_acted = None
+        wifi = self._wifi.ssid, needs_password(self._wifi.security)
+        if wifi != self._last_wifi:
+            self._second_look.stop()
+            self._last_wifi = wifi
+            self._forget_wifi()
+        self._check_ping_usable()
         self.wifiChanged.emit()
         self._check_wifi()
+        self._finish_start()
+        self._automation.check_pause()       # its end may have waited for a network
+
+    def _finish_start(self):
+        """What has waited for a network since the start, unless an order to connect replaces it."""
+        if not self._wifi.online or self.connect_pending:
+            return
         if self._start_connect_waiting:
             self._start_connect_waiting = False
             self.autoconnect_if_wanted()     # now that the rules can see the network
+        if self._lost_waiting:
+            self.lost_before_start()
+
+    def _forget_wifi(self):
+        """The WLAN protection may act in this WLAN (again)."""
+        self._wifi_acted = self._wifi_warned = None
 
     def _check_wifi(self):
+        phase = self._account["phase"]
+        if phase in ("starting", "loading", "leaving"):
+            return
         # network rules first; a network with a rule is left to the rule
-        if self._automation.apply_rules(self._wifi.network, self._account["phase"] == "ready"):
+        ready = phase == "ready"
+        can_connect = ready and self.signed_in
+        if self._automation.apply_rules(self._wifi.network, ready, can_connect):
             return
         if self._automation.paused:
             return
         mode = self._config.get("wifiMode")
         ssid = self._wifi.ssid
-        if (mode == "off" or not self._wifi_is_risky() or self._account["phase"] != "ready"
-                or self._wifi_acted == ssid):
+        if mode == "off" or not self._wifi_is_risky() or self._wifi_acted == ssid:
+            return
+        # signed out or not started it can only warn; it connects once the app is ready
+        connect = mode == "connect" and can_connect
+        if not connect and (self._wifi_warned == ssid or not ready and self._service.tunnel_exists()):
             return
         state = self._status["state"]
-        if state in ("connected", "connecting") or (state == "error" and self._status.get("reconnectAt")):
+        if (state in ("connected", "connecting", "disconnecting")      # checked again once it is "disconnected"
+                or state == "error" and self._status.get("reconnectAt") or self.connect_pending):
             return
-        if state == "disconnecting":
-            return     # checked again once the state is "disconnected"
-        self._wifi_acted = ssid
+        self._wifi_warned = ssid
+        if ready:
+            self._wifi_acted = ssid
         is_open = not self._wifi.security
-        if mode == "connect":
+        if connect:
             text = (tr("Du bist in einem offenen WLAN „{ssid}“. Das VPN wird verbunden.", ssid=ssid) if is_open
                     else tr("Du bist in einem unbekannten WLAN „{ssid}“. Das VPN wird verbunden.", ssid=ssid))
             self.notify(text, "wifi")
@@ -815,18 +1199,34 @@ class Backend(QObject):
             trusted = list(self._config.get("trustedNetworks") or [])
             if ssid not in trusted:
                 self._config.set("trustedNetworks", trusted + [ssid])
+            trusted_open = self._config.get("trustedOpen")
+            if not needs_password(self._wifi.security) and ssid not in trusted_open:
+                self._config.set("trustedOpen", trusted_open + [ssid])
             self.appConfigChanged.emit()
             self.wifiChanged.emit()
 
     @Slot(str)
     def untrustNetwork(self, ssid):
-        self._config.set("trustedNetworks", [n for n in self._config.get("trustedNetworks") or [] if n != ssid])
+        for key in ("trustedNetworks", "trustedOpen"):
+            self._config.set(key, [n for n in self._config.get(key) if n != ssid])
         self.appConfigChanged.emit()
         self.wifiChanged.emit()
+        if ssid == self._wifi.ssid:
+            self._forget_wifi()
+            self._check_wifi()
 
     # ---------- autostart, menu entry, shortcut ----------
+    def _demo_refuses(self) -> bool:
+        """The demo leaves autostart, menu, apvc, KRunner and the shortcut of the real app alone."""
+        if self._account["demo"]:
+            self.notify(tr("Im Demo-Modus nicht verfügbar."))
+            self.systemChanged.emit()      # the switch falls back
+        return self._account["demo"]
+
     def _set_desktop_entry(self, kind, on, failed_text):
         """failed_text: N_() text with an {error} field, shown when the change fails."""
+        if self._demo_refuses():
+            return
         try:
             desktop.set_enabled(kind, on)
         except OSError as exc:
@@ -844,6 +1244,8 @@ class Backend(QObject):
 
     @Slot(bool)
     def setShortcutEnabled(self, on):
+        if self._demo_refuses():
+            return
         self._config.set("shortcutEnabled", bool(on))
         if on:
             self._apply_shortcut()
@@ -859,7 +1261,7 @@ class Backend(QObject):
                    Qt.Key_Super_R, 0, Qt.Key_unknown):
             return
         mods = int(modifiers) & MODIFIER_MASK
-        if not mods:
+        if not mods & SHORTCUT_MODIFIERS:
             self._shortcut_error = tr("Nimm mindestens eine Taste wie Meta, Strg oder Alt dazu.")
             self.systemChanged.emit()
             return
@@ -879,58 +1281,75 @@ class Backend(QObject):
         self._config.set("shortcut", combo)
         self.systemChanged.emit()
 
-    def _apply_shortcut(self, combo=None) -> bool:
-        """Registers combo (default: the saved one). Returns whether it is active now."""
+    def _apply_shortcut(self, combo=None, keep=False) -> bool:
+        """Registers combo (default: the saved one). Returns whether it is active now.
+        keep: takes over what KDE has stored, see GlobalShortcut.register()."""
         if combo is None:
             combo = self._config.get("shortcut")
         if self._shortcut is None:
             self._shortcut = GlobalShortcut(parent=self)
             self._shortcut.activated.connect(self.toggleConnection)
-        ok = False
+        active = self._shortcut.register(combo, keep)
+        if active and takes_letters(active):    # KDE may still have it from an older version
+            active = self._shortcut.register(combo)
         if not self._shortcut.available:
-            self._shortcut_error = tr("KDEs Kurzbefehl-Dienst (kglobalaccel) läuft nicht.")
-        elif not self._shortcut.register(combo):
+            self._shortcut_error = tr("KDEs Dienst für Tastenkürzel (kglobalaccel) läuft nicht.")
+        elif active is None:
             self._shortcut_error = tr("{key} ist schon belegt.", key=key_text(combo))
         else:
             self._shortcut_error = ""
-            ok = True
+            if not active:                      # the key was removed in System Settings
+                self._config.set("shortcutEnabled", False)
+                self._shortcut.unregister()
+            elif keep and active != combo:      # ... or changed there
+                self._config.set("shortcut", active)
         self.systemChanged.emit()
-        return ok
+        return bool(active)
 
     # ---------- pause and IP rotation ----------
-    @Slot(int, result=str)
-    def pause(self, minutes):
-        if not self._vpn_ready():
-            return tr("Die App ist noch nicht bereit.")
-        return self._automation.pause(minutes)
+    # The slots are for the window and the tray and show a refusal as a message;
+    # the D-Bus interface uses .automation and passes the refusal on to the caller.
+    @property
+    def automation(self) -> Automation:
+        return self._automation
 
-    @Slot(result=str)
+    def _automate(self, action, *args):
+        if self._vpn_ready():
+            try:
+                action(*args)
+            except Failed as exc:
+                self.notify(str(exc), "warning")
+
+    @Slot(int)
+    def pause(self, minutes):
+        self._automate(self._automation.pause, minutes)
+
+    @Slot()
     def resume(self):
-        if not self._vpn_ready():
-            return tr("Die App ist noch nicht bereit.")
-        return self._automation.resume()
+        self._automate(self._automation.resume)
 
     @Slot()
     def endPause(self):
-        self._automation.end_pause()
+        if self._automation.paused:
+            self.disconnect()       # it also helps a VPN that has not gone off yet
 
-    @Slot(result=str)
+    @Slot()
     def rotateNow(self):
-        if not self._vpn_ready():
-            return tr("Die App ist noch nicht bereit.")
-        return self._automation.rotate()
+        self._automate(self._automation.rotate)
 
     # ---------- own server lists ----------
-    @Slot(str)
-    def connectList(self, list_id):
+    @Slot(str, result=bool)
+    def connectList(self, list_id, *, origin=""):
+        """Returns False if no server of the list is free (or the list is gone)."""
         lst = next((l for l in self._config.get("serverLists") if l.get("id") == list_id), None)
         if lst is None or not self._vpn_ready():
-            return
+            return False
         name = self.pick_server(lst["entries"])
         if not name:
             self.error(tr("Kein Server aus „{list}“ ist gerade frei.", list=lst['name']))
-            return
-        self._service.connect_server(name)
+            return False
+        self._connect(self._service.connect_server, name, origin=origin)
+        return True
 
     @Slot("QVariantMap")
     def saveServerList(self, data):
@@ -941,10 +1360,11 @@ class Backend(QObject):
             e = e.upper()
             if e and e not in entries:
                 entries.append(e)
-        item = {"id": data.get("id") or uuid.uuid4().hex[:8],
-                "name": (data.get("name") or "").strip() or tr("Neue Liste"),
-                "icon": data.get("icon") or "view-list-details", "entries": entries}
         lists = list(self._config.get("serverLists"))
+        list_id = data.get("id") or uuid.uuid4().hex[:8]
+        item = {"id": list_id,
+                "name": _free_name((data.get("name") or "").strip() or tr("Neue Liste"), list_id, lists),
+                "icon": data.get("icon") or "view-list-details", "entries": entries}
         index = next((i for i, l in enumerate(lists) if l["id"] == item["id"]), None)
         if index is None:
             lists.append(item)
@@ -955,35 +1375,51 @@ class Backend(QObject):
 
     @Slot(str)
     def deleteServerList(self, list_id):
+        name = next((l["name"] for l in self._config.get("serverLists") if l["id"] == list_id), "")
         self._config.set("serverLists", [l for l in self._config.get("serverLists") if l["id"] != list_id])
-        self._config.set("networkRules", [r for r in self._config.get("networkRules")
-                                          if not (r["action"] == "list" and r.get("target") == list_id)])
-        self.appConfigChanged.emit()
-        self.wifiChanged.emit()
+        self._release_rules("list", list_id, name)
 
     # ---------- network rules ----------
+    def _release_rules(self, action, target, name):
+        """A profile or server list was deleted: its rules stay and connect to the
+        fastest server, so that these networks do not lose the VPN unnoticed."""
+        def released(rule):
+            if rule["action"] == action and rule.get("target") == target:
+                return {**rule, "action": "connect", "target": ""}
+            return rule
+        before = self._config.get("networkRules")
+        rules = [released(r) for r in before]
+        self._set_rules(rules)
+        if rules != before:
+            self.notify(tr("„{name}“ ist gelöscht. Die Netzwerkregeln damit verbinden jetzt mit dem "
+                           "schnellsten Server.", name=name), "warning")
+
+    def _set_rules(self, rules):
+        """Stores the rules. If another one (or none any more) now decides for the
+        current network, it acts at once; else what was done here stays."""
+        before = self._automation.rule_for(self._wifi.network)
+        self._config.set("networkRules", rules)
+        self.appConfigChanged.emit()
+        self.wifiChanged.emit()
+        if self._automation.rule_for(self._wifi.network) != before:
+            self._automation.network_changed()
+            self._check_wifi()
+
     @Slot(str, str, str, str)
     def addNetworkRule(self, kind, name, action, target):
         if kind not in ("wifi", "ethernet", "mobile") or action not in RULE_ACTIONS:
             return
+        name = name.strip()
         rules = [r for r in self._config.get("networkRules") if not (r["kind"] == kind and r["name"] == name)]
-        rule_id = uuid.uuid4().hex[:8]
-        rules.append({"id": rule_id, "kind": kind, "name": name, "action": action, "target": target or ""})
-        self._config.set("networkRules", rules)
-        self.appConfigChanged.emit()
-        self.wifiChanged.emit()
-        # a new rule that decides for the current network acts now; one for
-        # another network leaves the rule already carried out here alone
-        current = self._automation.rule_for(self._wifi.network)
-        if current is not None and current["id"] == rule_id:
-            self._automation.network_changed()
-            self._check_wifi()
+        rule = {"id": uuid.uuid4().hex[:8], "kind": kind, "name": name, "action": action, "target": target or ""}
+        network = self._wifi.network or {}
+        if network.get("open") and name in self._automation.names(network):
+            rule["open"] = True
+        self._set_rules(rules + [rule])
 
     @Slot(str)
     def deleteNetworkRule(self, rule_id):
-        self._config.set("networkRules", [r for r in self._config.get("networkRules") if r["id"] != rule_id])
-        self.appConfigChanged.emit()
-        self.wifiChanged.emit()
+        self._set_rules([r for r in self._config.get("networkRules") if r["id"] != rule_id])
 
     # ---------- event scripts ----------
     @Slot(str, str)
@@ -997,7 +1433,7 @@ class Backend(QObject):
 
     @Slot(str)
     def testScript(self, event):
-        self._automation.run_script(event, {**self._status, "state": self._status["state"]}, test=True)
+        self._automation.run_script(event, self._status, test=True)
 
     # ---------- latency ranking ----------
     @Slot()
@@ -1005,7 +1441,7 @@ class Backend(QObject):
         if self._latency_state["running"] or not self._vpn_ready():
             return
         if self._status["state"] != "disconnected":
-            self.notify(tr("Trenne zuerst das VPN: im Tunnel liefe jeder Ping über den verbundenen Server."), "warning")
+            self.notify(tr("Trenne zuerst das VPN: Im Tunnel liefe jeder Ping über den verbundenen Server."), "warning")
             return
         try:
             targets = self._service.latency_targets()
@@ -1023,7 +1459,8 @@ class Backend(QObject):
 
         def progress(fraction):
             def apply():
-                if self._latency_state["running"]:
+                # in steps: the lists with the results follow each of them
+                if not cancel.is_set() and fraction - self._latency_state["progress"] >= 0.05:
                     self._latency_state = {**self._latency_state, "progress": fraction}
                     self.latencyChanged.emit()
             self.post(apply)
@@ -1034,7 +1471,10 @@ class Backend(QObject):
 
             def done():
                 if cancel.is_set():
-                    self._latency_state = {"running": False, "progress": 0.0, "error": ""}
+                    return
+                if not self._in_network(network):
+                    self._latency_state = {"running": False, "progress": 0.0,
+                                           "error": tr("Abgebrochen: Das Netzwerk hat sich geändert.")}
                 elif not any(v is not None for v in results.values()):
                     self._latency_state = {"running": False, "progress": 0.0,
                                            "error": tr("Kein Server hat geantwortet. Ist das Internet gesperrt, etwa "
@@ -1049,18 +1489,36 @@ class Backend(QObject):
 
         threading.Thread(target=work, name="latency", daemon=True).start()
 
-    def _check_latency_age(self):
-        fresh = self._latency.fresh
-        if fresh != self._latency_was_fresh:
-            self._latency_was_fresh = fresh
-            self.latencyChanged.emit()
+    def _in_network(self, name) -> bool:
+        """Whether this is the network called name; yes while one of them is not known."""
+        current = (self._wifi.network or {}).get("name", "")
+        return not name or not current or name == current
+
+    def _ping_usable(self) -> bool:
+        return self._latency.fresh and self._in_network(self._latency.network)
+
+    def _check_ping_usable(self):
+        if (self._latency.fresh, self._in_network(self._latency.network)) != self._ping_was:
+            self.latencyChanged.emit()           # _get_latency() notes the new state
 
     @Slot()
     def clearLatency(self):
-        self._latency_cancel.set()
         self._latency.clear()
-        self._latency_state = {"running": False, "progress": 0.0, "error": ""}
+        self._end_ping_test()
+
+    def _end_ping_test(self, reason=""):
+        """At once: whatever its threads still deliver is dropped. Same for the speed test."""
+        self._latency_cancel.set()
+        self._latency_state = {"running": False, "progress": 0.0, "error": reason}
         self.latencyChanged.emit()
+
+    def _end_measurements(self):
+        """The VPN connection has changed: part of the numbers would belong to another one."""
+        reason = tr("Abgebrochen: Die VPN-Verbindung hat sich geändert.")
+        if self._latency_state["running"]:
+            self._end_ping_test(reason)
+        if self._speed["running"]:
+            self._end_speed_test(reason)
 
     # ---------- speed test ----------
     @Slot()
@@ -1068,17 +1526,15 @@ class Backend(QObject):
         if self._speed["running"]:
             return
         self._speed_cancel = cancel = threading.Event()
-        self._speed = {"running": True, "phase": "ping", "current": 0.0, "fraction": 0.0, "error": "",
-                       "ping": 0.0, "down": 0.0, "up": 0.0}
+        self._speed = {**NO_SPEED, "running": True, "phase": "ping"}
         self.speedTestChanged.emit()
         st = dict(self._status)
-        # with split tunneling "only these apps" the test may run outside the VPN
-        maybe_outside = leaktest.app_outside_tunnel(dict(self._split), int(self._settings.get("killSwitch", 0) or 0))
+        maybe_outside = self.split_in_use == "include"      # then the test may run outside the VPN
         run = getattr(self._service, "speedtest", None) or speedtest.run
 
         def progress(phase, mbit, fraction):
             def apply():
-                if not self._speed["running"]:
+                if cancel.is_set():
                     return
                 values = {"phase": phase, "current": round(mbit, 1), "fraction": fraction}
                 if phase == "upload" and self._speed["phase"] == "download":
@@ -1097,11 +1553,13 @@ class Backend(QObject):
                 result, error = None, tr("Der Test ist fehlgeschlagen: {error}", error=str(exc) or type(exc).__name__)
 
             def done():
+                if cancel.is_set():
+                    return
+                cancel.set()         # a thread that still hangs has no more to say
                 if result:
-                    # the address the test server saw decides; a changed split
-                    # tunneling setting may not apply to the running connection yet
+                    # the address the test server saw decides: the app may be let through all the same
                     seen = result.pop("ip", "") or ""
-                    outside = maybe_outside and not (seen and seen == st.get("ip"))
+                    outside = maybe_outside and not leaktest.near(seen, st["ip"])
                     vpn = st["state"] == "connected" and not outside
                     if outside and st["state"] == "connected":
                         self.notify(tr("Split Tunneling „Nur diese“: Der Test lief außerhalb des VPN."),
@@ -1111,8 +1569,7 @@ class Backend(QObject):
                         "server": st["server"] if vpn else "", "country": st["countryCode"] if vpn else "",
                         "protocol": st["protocol"] if vpn else ""})
                     log.info("Speed test: %.1f / %.1f Mbit/s, %.0f ms", result["down"], result["up"], result["ping"])
-                self._speed = {"running": False, "phase": "", "current": 0.0, "fraction": 0.0, "error": error,
-                               **(result or {"ping": 0.0, "down": 0.0, "up": 0.0})}
+                self._speed = {**NO_SPEED, "error": error, **(result or {})}
                 self.speedTestChanged.emit()
                 self.statsChanged.emit()
             self.post(done)
@@ -1121,7 +1578,13 @@ class Backend(QObject):
 
     @Slot()
     def cancelSpeedTest(self):
+        if self._speed["running"]:
+            self._end_speed_test()
+
+    def _end_speed_test(self, reason=""):
         self._speed_cancel.set()
+        self._speed = {**NO_SPEED, "error": reason}
+        self.speedTestChanged.emit()
 
     # ---------- details ----------
     @Slot(result="QVariantMap")
@@ -1144,25 +1607,36 @@ class Backend(QObject):
             self._log_dirty = False
             self.logChanged.emit()
 
-    @Slot(bool, result=str)
-    def logText(self, warnings_only):
-        return self._log.text(logging.WARNING if warnings_only else logging.INFO)
+    @Slot(bool, int, result=str)
+    def logText(self, warnings_only, last):
+        """The last entries of the log as they are, for the log view."""
+        return self._log.text(logging.WARNING if warnings_only else logging.INFO, last=last)
+
+    @Slot(bool)
+    def copyLog(self, warnings_only):
+        """The whole log, without what the problem report leaves out too."""
+        self.copyText(diagnostics.log_for_sharing(self, logging.WARNING if warnings_only else logging.INFO))
+        self.notify(tr("Protokoll kopiert."))
 
     @Slot(result=str)
     def reportText(self):
         return diagnostics.build_report(self)
 
-    @Slot(str, result=str)
+    @Slot()
+    def copyReport(self):
+        self.copyText(self.reportText())
+        self.notify(tr("Problembericht kopiert."))
+
+    @Slot(str)
     def exportReport(self, url):
-        """Writes the problem report; returns an error text or ""."""
         from PySide6.QtCore import QUrl
         path = QUrl(url).toLocalFile() if url.startswith("file:") else url
         try:
             Path(path).write_text(diagnostics.build_report(self), encoding="utf-8")
         except OSError as exc:
-            return tr("Konnte nicht speichern: {error}", error=exc.strerror or exc)
+            self.error(tr("Konnte nicht speichern: {error}", error=exc.strerror or exc))
+            return
         self.notify(tr("Problembericht gespeichert: {path}", path=path))
-        return ""
 
     @Slot(str)
     def copyText(self, text):
@@ -1173,6 +1647,8 @@ class Backend(QObject):
     @Slot(bool)
     def setKrunner(self, on):
         self._set_desktop_entry("krunner", on, N_("Der KRunner-Eintrag konnte nicht geändert werden: {error}"))
+        if self._dbus is not None:
+            self._dbus.krunner_changed()
 
     @Slot(bool)
     def setCli(self, on):
@@ -1190,17 +1666,30 @@ class Backend(QObject):
         if hasattr(self._service, "simulate_drop"):
             self._service.simulate_drop()
 
-    @Slot(str, result="QVariantList")
+    @Slot(str, result=str)
     def servers(self, code):
-        return self._service.servers_for(code)
+        """The servers of a country as JSON: handed over one by one, thousands of them stop the window."""
+        return json.dumps(self._service.servers_for(code))
 
     @Slot(str, "QVariant")
     def setSetting(self, key, value):
         value = _from_js(value)
-        if self._account["phase"] != "ready":
+        if self._account["phase"] != "ready" and not (key == "killSwitch" and not int(value or 0)):
             self.settingsChanged.emit()     # the switch falls back
             return
+        if key == "killSwitch" and int(value or 0) and not self._settings.get("killSwitch") \
+                and self._status["state"] != "disconnected":
+            # Proton prepares the block, with the way around it for WireGuard's own packets, only while connecting
+            self.settingsChanged.emit()
+            self.notify(tr("Trenne zuerst, dann lässt sich der Kill Switch einschalten."), "warning")
+            return
         self._service.save_setting(key, value)
+
+    @Slot()
+    def refreshSettings(self):
+        """The window comes up: Proton's own app may have changed the settings it shares with this one."""
+        if self._account["phase"] == "ready":
+            self._service.refresh_settings()
 
     @Slot(str, "QVariant")
     def setAppConfig(self, key, value):
@@ -1208,7 +1697,7 @@ class Backend(QObject):
         self._config.set(key, value)
         self.appConfigChanged.emit()
         if key in ("wifiMode", "wifiScope"):
-            self._wifi_acted = None
+            self._forget_wifi()
             self.wifiChanged.emit()
             self._check_wifi()
 
@@ -1221,26 +1710,21 @@ class Backend(QObject):
     def requestShowWindow(self):
         self.showWindowRequested.emit()
 
-    def begin_auto_connect(self) -> bool:
+    def may_auto_connect(self, instead=False) -> bool:
         """Start-up, network rules and WLAN protection can all ask to connect
-        within the same moment; the "connecting" state of the first request
-        arrives only later from the service thread, so the request itself is
-        remembered. Returns False if another one is on its way (or the app is
-        not ready); otherwise the caller connects now."""
-        if self._autoconnect_pending or self._account["phase"] != "ready":
-            return False
-        self._autoconnect_pending = True
-        self._autoconnect_timer.start()
-        return True
+        within the same moment: only the first one may.
+        instead: replaces the other one, which was meant for another network."""
+        return self._account["phase"] == "ready" and (instead or not self.connect_pending)
 
     def autoconnect_if_wanted(self, force=False, fastest=False) -> bool:
         """force: connect even without "connect on start" (rules, WLAN protection).
-        fastest: the fastest server, as the connect button; else the last country.
+        fastest: the fastest server, as the connect button; else the last country
+        that has a server for this account right now.
         Returns True if it started a connection."""
         if not force:
             if not self._config.get("connectOnStart"):
                 return False
-            if not self._wifi.known:
+            if not self._wifi.online:
                 self._start_connect_waiting = True
                 return False
             # start-up: a network rule for the network in use decides instead,
@@ -1249,20 +1733,61 @@ class Backend(QObject):
                 return False
         if self._status["state"] not in ("disconnected", "error") or self._automation.paused:
             return False
-        if not self.begin_auto_connect():
+        if not self.may_auto_connect():
             return False
-        recents = self._config.get("recents")
-        name = self._ranked([]) if fastest else ""
+        country = "" if fastest else next((c for c in self._config.get("recents") if self.pick_server([c])), "")
+        name = self._ranked([country] if country else [])
         if name:
-            self._service.connect_server(name)
-        elif recents and not fastest:
-            self._service.connect_country(recents[0])
+            self._connect(self._service.connect_server, name, origin="auto")
+        elif country:
+            self._connect(self._service.connect_country, country, origin="auto")
         else:
-            self._service.connect_fastest()
+            self._connect(self._service.connect_fastest, origin="auto")
         return True
 
-    def _clear_autoconnect_pending(self):
-        self._autoconnect_pending = False
+    def lost_before_start(self):
+        """The last connection ended while the app was not running, and Proton's block is
+        still up. One of them deals with it, in this order: the network's rule, the WLAN
+        protection (both have had their turn by now), "connect on start", the reconnection."""
+        self._lost_waiting = not self._wifi.online
+        if self._lost_waiting or self._status["state"] != "error" or self.connect_pending:
+            return
+        rule = self._automation.rule_for(self._wifi.network)
+        if rule is not None:
+            if rule["action"] == "none":
+                self.disconnect_by_rule()    # no VPN wanted here: only the block goes
+        elif self._config.get("connectOnStart"):
+            self.autoconnect_if_wanted()
+        elif self._config.get("autoReconnect"):
+            self._connect(self._service.restore_lost, origin="auto")
+        else:
+            self.notify(tr("Die letzte VPN-Verbindung ist abgebrochen. Verbinde neu oder trenne, damit das "
+                           "Internet wieder geht."), "warning")
+
+    # ---------- quitting ----------
+    @Slot(result=bool)
+    def quitLeavesBlock(self):
+        """Whether the kill switch would go on blocking the internet without the app."""
+        kill_switch, state = int(self._settings.get("killSwitchInForce") or 0), self._status["state"]
+        on_the_way = state == "connecting" or not self._ending and (state == "disconnecting" or self.connect_pending)
+        return bool(kill_switch and (on_the_way or state == "error")
+                    or kill_switch == 2 and state in ("disconnecting", "disconnected"))
+
+    @Slot()
+    def requestQuit(self):
+        """Quits, but asks first when the internet would stay blocked."""
+        if self.quitLeavesBlock():
+            self.showWindowRequested.emit()
+            self.quitQuestion.emit()
+        else:
+            self.quitRequested.emit()
+
+    @Slot(bool)
+    def quit(self, disconnect):
+        """The answer to quitQuestion."""
+        if disconnect:
+            self._service.disconnect()       # the service finishes it before it stops
+        self.quitRequested.emit()
 
     def shutdown(self):
         self._traffic_timer.stop()
@@ -1272,15 +1797,24 @@ class Backend(QObject):
         self._latency_cancel.set()
         self._speed_cancel.set()
         self._automation.shutdown()
+        if self._shortcut is not None:
+            self._shortcut.deactivate()
         if self._dbus is not None:
             self._dbus.stop()
         self._wifi.stop()
         try:
-            self._history.end()
+            self._history.close()
         finally:
             self._service.shutdown()
 
     # ---------- traffic ----------
+    def _refresh_stats(self):
+        moved = booted_at() - self._booted_at
+        if abs(moved) > 2:       # the clock was corrected: the connection is as old as before
+            self._booted_at += moved
+            self.update_status(since=int(self._status["since"] + moved * 1000))
+        self.statsChanged.emit()
+
     def _sample_traffic(self):
         rx, tx = self._service.read_traffic()
         now = time.monotonic()
@@ -1298,13 +1832,15 @@ class Backend(QObject):
 
 
 def _describe_error(exc: BaseException) -> str:
+    if wallet.is_closed(exc):
+        return tr(wallet.CLOSED)
     name = type(exc).__name__
     text = str(exc).strip()
     known = {
         "ServerNotFoundError": N_("Kein passender Server verfügbar."),
         "ProtonAPINotReachable": N_("Proton ist gerade nicht erreichbar. Prüfe deine Internetverbindung."),
-        "ProtonAPINotAvailable": N_("Proton ist gerade nicht erreichbar. Versuch es gleich noch mal."),
-        "ProtonAPIAuthenticationNeeded": N_("Deine Sitzung ist abgelaufen. Melde dich neu an."),
+        "ProtonAPINotAvailable": N_("Proton ist gerade nicht erreichbar. Versuch es gleich noch einmal."),
+        "ProtonAPIAuthenticationNeeded": SESSION_ENDED,
         "VPNConnectionFoundAtLogout": N_("Trenne zuerst die VPN-Verbindung."),
     }
     if name in known:

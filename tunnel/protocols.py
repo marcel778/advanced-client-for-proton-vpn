@@ -6,13 +6,15 @@
 Proton's library labels its own protocols inconsistently ("Wireguard UDP" next
 to "WireGuard", "Auto"). The app shows these names instead. Proton's own
 protocols ("protun", among them Stealth) only exist when the beta package
-proton-vpn-linux is installed; without it the library does not offer them, so
-they never reach the lists.
+proton-vpn-linux is installed (newer versions of the library bring it along);
+without it the library does not offer them, so they never reach the lists.
 """
 from .i18n import N_, tr
 
 # Package that brings Proton's own protocols (NetworkManager plugin "protun").
 PROTUN_PACKAGE = "proton-vpn-linux"
+
+_SMART = (N_("Smart (automatisch)"), N_("Wählt selbst das Proton-Protokoll, das im aktuellen Netz durchkommt."))
 
 # id: (name, explanation); the order is the order of the list
 _PROTOCOLS = {
@@ -22,8 +24,8 @@ _PROTOCOLS = {
                     N_("Bewährt und überall unterstützt, aber langsamer als WireGuard.")),
     "openvpn-tcp": (N_("OpenVPN (TCP)"),
                     N_("Kommt auch durch Netze, die UDP stören, ist aber am langsamsten.")),
-    "protun-auto": (N_("Smart (automatisch)"),
-                    N_("Wählt selbst das Proton-Protokoll, das im aktuellen Netz durchkommt.")),
+    "protun-auto": _SMART,
+    "protun-smart": _SMART,      # its name in newer versions of the library
     "protun-udp": (N_("Proton WireGuard (UDP)"),
                    N_("WireGuard in Protons eigener Umsetzung.")),
     "protun-tcp": (N_("Proton WireGuard (TCP)"),
@@ -38,16 +40,28 @@ def is_protun(protocol_id: str) -> bool:
     return str(protocol_id or "").startswith("protun")
 
 
+def supports_split_tunneling(protocol_id: str) -> bool:
+    """True if Proton's split tunneling has an effect with this protocol."""
+    if is_protun(protocol_id):
+        try:       # libraries that support it for these protocols have this constant
+            from proton.vpn.connection import FWMARK_VALUE  # noqa: F401  pylint: disable=unused-import
+        except ImportError:
+            return False
+        return True
+    return protocol_id == "wireguard"
+
+
 def label(protocol_id: str, fallback: str = "") -> str:
     entry = _PROTOCOLS.get(protocol_id)
     return tr(entry[0]) if entry else (fallback or protocol_id or "")
 
 
 def entry(protocol_id: str, fallback: str = "") -> dict:
-    """One list entry for the UI: value, label, hint, beta."""
+    """One list entry for the UI: value, label, hint, beta, splits (split tunneling works with it)."""
     hint = _PROTOCOLS.get(protocol_id, ("", ""))[1]
     return {"value": protocol_id, "label": label(protocol_id, fallback),
-            "hint": tr(hint) if hint else "", "beta": is_protun(protocol_id)}
+            "hint": tr(hint) if hint else "", "beta": is_protun(protocol_id),
+            "splits": supports_split_tunneling(protocol_id)}
 
 
 def entries(available) -> list:

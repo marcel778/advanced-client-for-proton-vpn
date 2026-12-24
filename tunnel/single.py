@@ -20,7 +20,7 @@ import stat
 import time
 from pathlib import Path
 
-from .naming import APP_ID
+from .naming import APP_ID, xdg_dir
 
 log = logging.getLogger(__name__)
 
@@ -28,22 +28,23 @@ PATH, IFACE = "/Client", "io.github.apvc.Client"
 NO_LOCK = -1     # acquire() could not create the lock file: run without one
 
 
-def _private_dir() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
+def private_dir() -> Path:
+    """A folder of this user alone: the session's, or else one of the app's own."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if os.path.isabs(runtime):
         try:
             st = os.stat(runtime)
             if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
                 return Path(runtime)
         except OSError:
             pass
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / APP_ID
+    cache = xdg_dir("XDG_CACHE_HOME", ".cache") / APP_ID
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     return cache
 
 
 def _lock_path(bus_name: str) -> Path:
-    return _private_dir() / f"{APP_ID}.{bus_name}.lock"
+    return private_dir() / f"{APP_ID}.{bus_name}.lock"
 
 
 def acquire(bus_name: str):
@@ -128,6 +129,37 @@ def _activate(bus_name: str) -> bool:
         return False
 
 
+def _answers(bus_name: str) -> bool:
+    """Whether a working instance owns the name, not one that hangs or another program."""
+    gi = _gi()
+    if gi is None:
+        return False
+    bus, GLib, Gio = gi
+    try:
+        bus.call_sync(bus_name, PATH, IFACE, "Status", None, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None)
+        return True
+    except GLib.Error as exc:
+        log.debug("Running instance did not answer: %s", exc.message)
+        return False
+
+
+def notify(title: str, text: str):
+    """A desktop notification without Qt, for errors before there is a window: nobody sees
+    stderr when the app was started from the menu or at login."""
+    gi = _gi()
+    if gi is None:
+        return
+    bus, GLib, Gio = gi
+    try:
+        # the last value: it stays until it is closed
+        bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "Notify",
+                      GLib.Variant("(susssasa{sv}i)", (title, 0, "network-vpn", title, text, [], {}, 0)),
+                      None, Gio.DBusCallFlags.NONE, 20000, None)
+    except GLib.Error as exc:
+        log.warning("No notification: %s", exc.message)
+
+
 def hand_over(bus_name: str, show: bool = True, wait: float = 10.0, lock=None):
     """Called when another instance seems to run. Returns (outcome, lock):
 
@@ -135,7 +167,8 @@ def hand_over(bus_name: str, show: bool = True, wait: float = 10.0, lock=None):
                lock is now ours, start normally
     "shown":   the running instance showed its window
     "running": show=False and another instance runs (or is starting)
-    "failed":  it holds the lock but did not answer for `wait` seconds
+    "failed":  it did not answer for `wait` seconds. With show=False only if it owns the
+               D-Bus name, because at login the other one may still be starting.
 
     The running instance may still be starting (no D-Bus name yet) or be
     quitting (name gone, lock still held), so this retries for `wait` seconds.
@@ -148,10 +181,10 @@ def hand_over(bus_name: str, show: bool = True, wait: float = 10.0, lock=None):
         if lock is not None and not taken:
             return "free", lock
         if taken:
-            if not show:
+            if not show and _answers(bus_name):
                 return "running", None
-            if _activate(bus_name):
+            if show and _activate(bus_name):
                 return "shown", None
         if time.monotonic() >= deadline:
-            return ("running" if not show else "failed"), None
+            return ("failed" if show or taken else "running"), None
         time.sleep(0.3)

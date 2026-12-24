@@ -16,6 +16,7 @@ Proton's official Linux app does not show these numbers, so this is opened as
 a second, short-lived connection next to the one Proton's library keeps.
 """
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -24,9 +25,10 @@ import struct
 import tempfile
 from pathlib import Path
 
+from .single import private_dir
+
 AGENT_HOST = "10.2.0.1"
 AGENT_PORT = 65432
-LOCAL_AGENT_LIB = Path("/usr/lib/python3/dist-packages/proton/vpn/local_agent.abi3.so")
 
 # Proton's estimate of what one blocked item would have cost (go-vpn-lib)
 AVG_BYTES = {"ads": 200 * 1024, "trackers": 50 * 1024, "malware": 750 * 1024}
@@ -34,16 +36,32 @@ AVG_BYTES = {"ads": 200 * 1024, "trackers": 50 * 1024, "malware": 750 * 1024}
 _ca_cache = None
 
 
+class Unsupported(Exception):
+    """The installed version of Proton's library lacks what the counter needs."""
+
+
+def _local_agent_lib() -> Path:
+    """Each distribution has its own folder for it, so Python has to say where it is."""
+    try:
+        spec = importlib.util.find_spec("proton.vpn.local_agent")
+    except ImportError:
+        spec = None
+    if spec is None or not spec.has_location:
+        raise Unsupported("proton.vpn.local_agent is not installed")
+    return Path(spec.origin)
+
+
 def proton_ca_pem() -> str:
     """The Proton VPN root and intermediate CA that ship inside Proton's local agent library."""
     global _ca_cache
     if _ca_cache is None:
-        data = LOCAL_AGENT_LIB.read_bytes()
+        lib = _local_agent_lib()
+        data = lib.read_bytes()
         pems = re.findall(rb"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s\\n]+?-----END CERTIFICATE-----", data)
         if not pems:
             # not cached, and never an empty string: with no CA data Python
             # would silently trust every public CA instead of Proton's own
-            raise RuntimeError("Keine Proton-CA in " + str(LOCAL_AGENT_LIB) + " gefunden")
+            raise Unsupported(f"no Proton CA in {lib}")
         _ca_cache = "\n".join(p.replace(b"\\n", b"\n").decode() for p in pems)
     return _ca_cache
 
@@ -74,7 +92,7 @@ async def fetch_stats(domain: str, certificate_pem: str, key_pem: str, timeout: 
     ctx.load_verify_locations(cadata=proton_ca_pem())
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     # ssl wants files; they live in a private temp dir only for the handshake
-    with tempfile.TemporaryDirectory(dir=os.environ.get("XDG_RUNTIME_DIR")) as tmp:
+    with tempfile.TemporaryDirectory(dir=private_dir()) as tmp:
         cert_file, key_file = Path(tmp) / "c.pem", Path(tmp) / "k.pem"
         for path, text in ((cert_file, certificate_pem), (key_file, key_pem)):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

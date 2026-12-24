@@ -13,6 +13,7 @@ import time
 
 from . import leaktest, protocols
 from .countries import country_name, entry_fields, sort_key
+from .filters import fits, matches
 from .i18n import N_, tr
 from .reconnector import Reconnector
 from .runner import AsyncRunner
@@ -39,6 +40,10 @@ HOME = {"homeIp": "203.0.113.42", "homeCountry": "Deutschland", "homeIsp": "Exam
         "homeLat": 51.31, "homeLon": 9.48}
 
 
+def _features(server) -> list:
+    return [name for name in ("p2p", "tor", "secureCore", "streaming") if server[name]]
+
+
 class DemoService:
     def __init__(self):
         self._runner = AsyncRunner()
@@ -63,8 +68,6 @@ class DemoService:
         if self._settings["protunAvailable"]:
             ids += ["protun-auto", "protun-udp", "protun-tcp", "protun-tls"]
         self._settings["protocols"] = protocols.entries([(i, "") for i in ids])
-        self._split = {"available": True, "enabled": False, "mode": "exclude",
-                       "apps": [], "ipRanges": ["192.168.0.0/16"]}
         self._stats_task = None
         self._blocked = {"ads": 0, "trackers": 0, "malware": 0}
         self._rx = 0
@@ -116,7 +119,7 @@ class DemoService:
             publish=b.update_status,
             is_enabled=lambda: bool(b.config_value("autoReconnect")),
             check_network=network_ok,
-            on_restored=lambda: b.notify(tr("Verbindung wiederhergestellt.")),
+            on_restored=lambda: b.notify(tr("Verbindung wiederhergestellt."), "restored"),
             on_dropped=lambda: b.notify(tr("VPN-Verbindung unterbrochen. Neuer Versuch läuft …"), "warning"),
         )
         self._reconnector.start()
@@ -124,7 +127,7 @@ class DemoService:
         b.update_account(phase="ready", name="demo@example.org", plan="Plus (Demo)", tier=2,
                          demo=True, **{**HOME, "homeCountry": country_name("DE"), "homeCountryCode": "DE"})
         b.update_settings(self._settings)
-        b.update_split_tunneling(self._split)
+        b.update_split_tunneling({"available": True})
         b.update_countries(self._countries())
         b.update_status(state="disconnected")
         b.post(lambda: b.set_fake_wifi("Corner Café", ""))
@@ -144,13 +147,11 @@ class DemoService:
         out = []
         for code, lat, lon, cities in DEMO_COUNTRIES:
             servers = self._servers[code]
-            std = [s for s in servers if not s["secureCore"] and s["enabled"]]
+            usable = [s for s in servers if s["enabled"]]
             out.append({
-                "code": code, "name": country_name(code), "load": min(s["load"] for s in std),
+                "code": code, "name": country_name(code), "load": self._pick(code)["load"],
                 "count": len(servers), "cities": len(cities), "lat": lat, "lon": lon, "locked": False,
-                "p2p": any(s["p2p"] for s in servers), "tor": any(s["tor"] for s in servers),
-                "secureCore": any(s["secureCore"] for s in servers),
-                "streaming": any(s["streaming"] for s in servers),
+                "maintenance": False, **matches(map(_features, usable)),
             })
         out.sort(key=lambda c: sort_key(c["name"]))
         return out
@@ -187,11 +188,8 @@ class DemoService:
         for s in pool:
             if not s["enabled"]:
                 continue
-            if s["name"] not in explicit:
-                if s["secureCore"] != bool(secure_core):
-                    continue
-                if (feature and not s[feature]) or (not feature and s["tor"]):
-                    continue
+            if s["name"] not in explicit and not fits(_features(s), feature, secure_core):
+                continue
             out.append({"name": s["name"], "country": s["name"].split("#")[0].split("-")[-1],
                         "load": s["load"], "score": s["load"]})
         return out
@@ -202,7 +200,7 @@ class DemoService:
     def latency_targets(self):
         out = []
         for code, servers in self._servers.items():
-            usable = sorted((s for s in servers if s["enabled"] and not s["secureCore"] and not s["tor"]),
+            usable = sorted((s for s in servers if s["enabled"] and fits(_features(s))),
                             key=lambda s: s["load"])
             for s in usable[:3]:
                 out.append({"name": s["name"], "country": code, "ip": s["ip"], "load": s["load"]})
@@ -226,8 +224,7 @@ class DemoService:
                  "protun-udp": "UDP 51820", "protun-tcp": "TCP 443", "protun-tls": "TLS 443"}
         # the protocol of the running connection, not a setting changed since
         pid = self._backend.status.get("protocolId") or self._settings["protocol"]
-        return {"entryIp": s["ip"], "ports": ports.get(pid, "UDP 51820, TCP 443, TLS 443"),
-                "protocolId": pid, "backend": "linuxnetworkmanager"}
+        return {"entryIp": s["ip"], "ports": ports.get(pid, "UDP 51820, TCP 443, TLS 443")}
 
     def speedtest(self, progress=None, cancel=None):
         """Pretends to run the speed test (about six seconds)."""
@@ -254,20 +251,29 @@ class DemoService:
     def submit_2fa(self, code):
         self._backend.update_account(phase="ready", busy=False)
 
+    def cancel_login(self):
+        self._backend.update_account(busy=False)
+
+    def signed_in(self):
+        return True
+
     def logout(self):
         self._backend.notify(tr("Im Demo-Modus gibt es keine Abmeldung."))
+
+    def refresh_settings(self):
+        pass
 
     def save_setting(self, key, value):
         changed = {}
         dns = dict(self._settings["customDns"])
         if key == "customDnsEnabled":
-            dns["enabled"] = bool(value) and bool(dns["servers"])
+            dns["enabled"] = bool(value) and any(":" not in ip for ip in dns["servers"])
             if dns["enabled"] and self._settings["netShield"]:
                 changed["netShield"] = 0
                 self._backend.notify(tr("NetShield ist aus, weil eigener DNS aktiv ist."))
         elif key == "customDnsServers":
             dns["servers"] = list(dict.fromkeys(str(v).strip() for v in value or []))
-            dns["enabled"] = dns["enabled"] and bool(dns["servers"])
+            dns["enabled"] = dns["enabled"] and any(":" not in ip for ip in dns["servers"])
         else:
             changed[key] = value
             if key == "netShield" and value and dns["enabled"]:
@@ -280,16 +286,11 @@ class DemoService:
 
     def connect_fastest(self):
         self._reconnector.user_action()
-        best = min((s for servers in self._servers.values() for s in servers
-                    if s["enabled"] and not s["secureCore"] and not s["tor"]),
-                   key=lambda s: s["load"])
-        self._start(best)
+        self._start(self._pick())
 
     def connect_country(self, code):
         self._reconnector.user_action()
-        best = min((s for s in self._servers.get(code.upper(), [])
-                    if s["enabled"] and not s["secureCore"] and not s["tor"]),
-                   key=lambda s: s["load"], default=None)
+        best = self._pick(code)
         if best is None:
             self._backend.error(tr("Kein Server in {country} verfügbar.", country=country_name(code)))
             return
@@ -303,16 +304,21 @@ class DemoService:
                     self._start(s)
                     return
 
-    def connect_best(self, code, feature, secure_core):
+    def connect_best(self, code, feature, secure_core, profile=None):
         self._reconnector.user_action()
         server = self._pick(code, feature, secure_core)
         if server is None:
             self._backend.error(tr("Kein Server passt zu dieser Auswahl in {country}.", country=country_name(code))
                                 if code else tr("Kein Server passt zu dieser Auswahl."))
             return
+        if profile is not None:
+            self._apply_profile_settings(profile)
         self._start(server)
 
     def connect_profile(self, profile):
+        self.connect_best(profile.get("country", ""), profile.get("feature", ""), profile.get("secureCore", False), profile)
+
+    def _apply_profile_settings(self, profile):
         for key, setting in (("protocol", "protocol"), ("netShield", "netShield"),
                              ("portForwarding", "portForwarding")):
             value = profile.get(key)
@@ -323,12 +329,10 @@ class DemoService:
                                         protocol=protocols.label(value)))
                 continue
             self.save_setting(setting, value)
-        self.connect_best(profile.get("country", ""), profile.get("feature", ""), profile.get("secureCore", False))
 
-    def _pick(self, code, feature, secure_core):
-        pool = self._servers.get(code.upper(), []) if code else [s for v in self._servers.values() for s in v]
-        cands = [s for s in pool if s["enabled"] and s["secureCore"] == bool(secure_core)
-                 and (s[feature] if feature else not s["tor"])]
+    def _pick(self, code="", feature="", secure_core=False):
+        pool = self._servers.get(code.upper(), []) if code else self._all()
+        cands = [s for s in pool if s["enabled"] and fits(_features(s), feature, secure_core)]
         return min(cands, key=lambda s: s["load"], default=None)
 
     # ---------- split tunneling, leak test, NetShield counter (fake) ----------
@@ -341,8 +345,7 @@ class DemoService:
                 {"name": "VLC media player", "path": "/usr/bin/vlc", "icon": "vlc"}]
 
     def save_split_tunneling(self, data):
-        self._split.update(data)
-        self._backend.update_split_tunneling(dict(self._split))
+        """Nothing to save: the window shows the change already."""
 
     def run_leak_test(self):
         token = self._backend.leak_generation
@@ -353,25 +356,29 @@ class DemoService:
             if st["state"] != "connected":
                 checks = [
                     leaktest.ip_check(HOME["homeIp"], HOME["homeIp"], "", "", "", connected=False),
-                    leaktest.check("dns", tr("DNS-Anfragen"), "fail",
+                    leaktest.check("dns", "fail",
                                    tr("DNS-Anfragen laufen über {interface}.", interface="wlp1s0")),
-                    leaktest.check("ipv6", "IPv6", "ok",
+                    leaktest.check("ipv6", "ok",
                                    tr("Dein Netz hat kein öffentliches IPv6. Nichts kann am Tunnel vorbei.")),
                     leaktest.kill_switch_check(self._settings["killSwitch"], False, []),
                     leaktest.webrtc_check(False, {"v4": HOME["homeIp"]}, home_ip=HOME["homeIp"]),
                 ]
             else:
+                split = dict(self._backend.splitTunneling)
+                if not leaktest.split_active(split, self._settings["killSwitch"], st["protocolId"]):
+                    split = None
                 checks = [
                     leaktest.ip_check(st["ip"], HOME["homeIp"], st["countryCode"], st["countryCode"], "Proton AG",
                                       exit_ip=st["ip"]),
-                    leaktest.check("dns", tr("DNS-Anfragen"), "ok", tr("Alle Anfragen gehen an den DNS-Server im Tunnel.")),
-                    leaktest.dns_server_check([{"ifname": "proton0", "servers": [{"addressString": leaktest.PROTON_DNS}]}]),
-                    leaktest.check("ipv6", "IPv6", "ok", tr("Protons IPv6-Schutz fängt alles außerhalb des Tunnels ab.")),
+                    leaktest.check("dns", "ok", tr("Alle Anfragen gehen an den DNS-Server im Tunnel.")),
+                    leaktest.dns_server_check([{"ifname": "proton0", "servers": [{"addressString": leaktest.PROTON_DNS}]}],
+                                              "proton0"),
+                    leaktest.check("ipv6", "ok", tr("Protons IPv6-Schutz fängt alles außerhalb des Tunnels ab.")),
+                    leaktest.routes_check([]),
                     leaktest.kill_switch_check(self._settings["killSwitch"], True,
                                                ["pvpnksintrf0"] if self._settings["killSwitch"] else []),
                     leaktest.webrtc_check(True, {"v4": st["ip"]}, home_ip=HOME["homeIp"], exit_ip=st["ip"],
-                                          bypassing=leaktest.bypassing_browsers(dict(self._backend.splitTunneling),
-                                                                                self._settings["killSwitch"])),
+                                          split=split),
                 ]
             self._backend.update_leak_test(checks, token=token)
         self._runner.submit(run, on_error=lambda exc: self._backend.update_leak_test([], str(exc), token=token))
@@ -406,7 +413,7 @@ class DemoService:
         fields = {
             "server": server["name"], "countryCode": code, "countryName": country_name(code),
             "city": server["city"], "load": server["load"], "lat": server["lat"], "lon": server["lon"],
-            "features": [k for k in ("p2p", "tor", "secureCore", "streaming") if server[k]],
+            "features": _features(server),
             "protocolId": self._settings["protocol"],
             "protocol": protocols.label(self._settings["protocol"]),
             "error": "", "errorSource": "",
@@ -424,9 +431,10 @@ class DemoService:
             self._fail_next = False
             self._reconnector.connection_lost(retry=True)
             source = N_("Der Server hat nicht rechtzeitig geantwortet.")
-            self._backend.update_status(state="error", error=tr(source), errorSource=source)
+            # Proton leaves its block there after a failed attempt, also with the kill switch off
+            self._show_drop(source, blocked=True)
             return
-        ip = f"185.{random.randint(100, 250)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
+        ip = "" if server["tor"] else f"185.{random.randint(100, 250)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
         port = random.randint(32000, 65000) if self._settings.get("portForwarding") and server["p2p"] else 0
         self._backend.update_status(state="connected", ip=ip, forwardedPort=port, **fields)
         self._reconnector.connection_up()
@@ -439,6 +447,9 @@ class DemoService:
     def retry_now(self):
         self._reconnector.retry_now()
 
+    def keep_trying(self):
+        self._reconnector.keep_trying()
+
     def simulate_drop(self):
         """Pretends the connection dropped; the first retry fails, the second works."""
         if self._backend.status["state"] != "connected":
@@ -446,9 +457,13 @@ class DemoService:
             return
         # the first retry fails; without automatic reconnection there is no retry to fail
         self._fail_next = bool(self._backend.config_value("autoReconnect"))
-        source = N_("Die Netzwerkverbindung ist weggefallen.")
-        self._backend.update_status(state="error", error=tr(source), errorSource=source)
+        self._show_drop(N_("Die Netzwerkverbindung ist weggefallen."), blocked=bool(self._settings["killSwitch"]))
         self._reconnector.connection_lost(retry=True)
+
+    def _show_drop(self, source, blocked):
+        self._backend.update_status(state="error", error=tr(source), errorSource=source, blocked=blocked)
+        if not self._backend.config_value("autoReconnect"):
+            self._backend.connection_failed(tr(source))
 
     def disconnect(self):
         self._reconnector.user_action()
@@ -458,10 +473,15 @@ class DemoService:
         async def run():
             self._backend.update_status(state="disconnecting")
             await asyncio.sleep(0.6)
-            self._backend.update_status(state="disconnected", server="", countryCode="",
+            if self._current is not None:
+                return  # the user picked a server meanwhile
+            self._backend.update_status(state="disconnected", server="", countryCode="", protocol="", protocolId="",
                                         countryName="", city="", ip="", load=-1, forwardedPort=0,
-                                        entryCode="", entryName="", entryLat=0.0, entryLon=0.0)
+                                        entryCode="", entryName="", entryLat=0.0, entryLon=0.0, error="")
         self._runner.submit(run)
+
+    def tunnel_exists(self):
+        return self._backend.status["state"] == "connected"
 
     def read_traffic(self):
         t = time.monotonic() - self._t0

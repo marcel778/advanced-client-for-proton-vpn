@@ -11,7 +11,7 @@ Popup {
     modal: true
     focus: true
     padding: 0
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    closePolicy: Theme.closePolicy
     width: Math.min(parent.width - 80, 800)
     height: Math.min(parent.height - 60, 600)
     anchors.centerIn: parent
@@ -31,12 +31,14 @@ Popup {
         { key: "diagnostics", label: qsTr("Diagnose"), icon: "view-list-text" },
         { key: "account", label: qsTr("Konto"), icon: "user-identity" }
     ]
+    signal logoutRequested()
     property string page: "connection"
     readonly property int pageIndex: Math.max(0, pages.findIndex(p => p.key === page))
     readonly property var s: backend.settings
     readonly property var app: backend.appConfig
     readonly property var sys: backend.system
     readonly property bool free: (backend.account.tier || 0) === 0
+    readonly property string plusOnly: free ? " " + qsTr("Nur mit Plus") + "." : ""      // after a switch's hint
 
     function openPage(key) { if (key) page = key; open() }
 
@@ -49,6 +51,13 @@ Popup {
     RowLayout {
         anchors.fill: parent
         spacing: 0
+        focus: true
+        // the keyboard's way to the parts of a page that hold no control
+        Keys.onPressed: event => {
+            const by = ({ [Qt.Key_Up]: -40, [Qt.Key_Down]: 40, [Qt.Key_PageUp]: 40 - stack.height, [Qt.Key_PageDown]: stack.height - 40 })[event.key]
+            event.accepted = by !== undefined
+            if (by) stack.children[stack.currentIndex].scroll(by)
+        }
 
         Rectangle {
             Layout.preferredWidth: 200
@@ -65,28 +74,39 @@ Popup {
                 Text { text: qsTr("Einstellungen"); color: Theme.text; font.pixelSize: 16; Layout.margins: 8; Layout.bottomMargin: 6 }
                 Repeater {
                     model: dlg.pages
-                    delegate: Rectangle {
+                    delegate: PageTab {
+                        id: nav
                         required property var modelData
                         required property int index
+                        selected: dlg.pageIndex === index
                         Layout.fillWidth: true
                         implicitHeight: 31
                         radius: 7
-                        color: dlg.pageIndex === index ? Theme.rowSelected : navArea.containsMouse ? Theme.rowHover : "transparent"
+                        text: modelData.label
+                        background: Rectangle { radius: nav.radius; color: nav.selected ? Theme.rowSelected : nav.hovered ? Theme.rowHover : "transparent" }
+                        Keys.onUpPressed: step(-1)
+                        Keys.onDownPressed: step(1)
+                        onClicked: dlg.page = modelData.key
                         Row {
                             anchors.verticalCenter: parent.verticalCenter
                             x: 10
                             spacing: 9
-                            Icon { name: modelData.icon; size: 16; color: dlg.pageIndex === index ? "#fff" : Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: modelData.label; color: dlg.pageIndex === index ? "#fff" : Theme.text; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
+                            Icon { name: nav.modelData.icon; size: 16; color: nav.selected ? "#fff" : Theme.textMuted; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: nav.text; color: nav.selected ? "#fff" : Theme.text; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
                         }
-                        MouseArea { id: navArea; anchors.fill: parent; hoverEnabled: true; onClicked: dlg.page = modelData.key }
                     }
                 }
                 Item { Layout.fillHeight: true }
+                Text {
+                    objectName: "versionText"
+                    text: qsTr("Version %1").arg(backend.version)
+                    color: Theme.textMuted; font.pixelSize: 11; Layout.leftMargin: 10
+                }
             }
         }
 
         StackLayout {
+            id: stack
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.margins: 24
@@ -99,13 +119,17 @@ Popup {
             SettingsPage {
                 objectName: "connectionPage"
                 SettingRow {
+                    id: killSwitchRow
+                    // Proton prepares the block only while connecting: switched on later, it would cut off the VPN too
+                    readonly property bool canSwitchOn: (dlg.s.killSwitch || 0) > 0 || backend.status.state === "disconnected"
                     title: "Kill Switch"
                     hint: qsTr("Blockiert das Internet, wenn das VPN abbricht. „Dauerhaft“ blockiert auch ohne VPN-Verbindung.")
+                          + (canSwitchOn ? "" : " " + qsTr("Einschalten geht nur ohne VPN-Verbindung: Trenne zuerst."))
                     Row {
                         spacing: 4
                         Choice { label: qsTr("Aus"); selected: (dlg.s.killSwitch || 0) === 0; onPicked: backend.setSetting("killSwitch", 0) }
-                        Choice { label: qsTr("An"); selected: dlg.s.killSwitch === 1; onPicked: backend.setSetting("killSwitch", 1) }
-                        Choice { label: qsTr("Dauerhaft"); selected: dlg.s.killSwitch === 2; onPicked: backend.setSetting("killSwitch", 2) }
+                        Choice { label: qsTr("An"); selected: dlg.s.killSwitch === 1; enabled: killSwitchRow.canSwitchOn; onPicked: backend.setSetting("killSwitch", 1) }
+                        Choice { label: qsTr("Dauerhaft"); selected: dlg.s.killSwitch === 2; enabled: killSwitchRow.canSwitchOn; onPicked: backend.setSetting("killSwitch", 2) }
                     }
                 }
                 Divider {}
@@ -130,22 +154,23 @@ Popup {
                     }
                 }
                 Divider {}
+                // Without a subscription, a paid setting left over from before can only go back to Proton's default.
                 SettingRow {
                     title: "VPN Accelerator"
-                    hint: qsTr("Schneller bei weit entfernten Servern.")
-                    ToggleSwitch { checked: dlg.s.vpnAccelerator === true; enabled: !dlg.free; onToggled: backend.setSetting("vpnAccelerator", checked) }
+                    hint: qsTr("Schneller bei weit entfernten Servern.") + (dlg.free ? " " + qsTr("Ausschalten geht nur mit Plus.") : "")
+                    ToggleSwitch { checked: dlg.s.vpnAccelerator === true; enabled: !dlg.free || dlg.s.vpnAccelerator === false; onToggled: backend.setSetting("vpnAccelerator", checked) }
                 }
                 Divider {}
                 SettingRow {
                     title: qsTr("Port Forwarding")
-                    hint: qsTr("Für Torrents und Spiele. Funktioniert nur auf P2P-Servern.")
-                    ToggleSwitch { checked: dlg.s.portForwarding === true; enabled: !dlg.free; onToggled: backend.setSetting("portForwarding", checked) }
+                    hint: qsTr("Für Torrents und Spiele. Funktioniert nur auf P2P-Servern.") + dlg.plusOnly
+                    ToggleSwitch { checked: dlg.s.portForwarding === true; enabled: !dlg.free || dlg.s.portForwarding === true; onToggled: backend.setSetting("portForwarding", checked) }
                 }
                 Divider {}
                 SettingRow {
                     title: qsTr("Moderate NAT")
-                    hint: qsTr("Hilft bei Online-Spielen und Videoanrufen.")
-                    ToggleSwitch { checked: dlg.s.moderateNat === true; enabled: !dlg.free; onToggled: backend.setSetting("moderateNat", checked) }
+                    hint: qsTr("Hilft bei Online-Spielen und Videoanrufen.") + dlg.plusOnly
+                    ToggleSwitch { checked: dlg.s.moderateNat === true; enabled: !dlg.free || dlg.s.moderateNat === true; onToggled: backend.setSetting("moderateNat", checked) }
                 }
                 Divider {}
 
@@ -158,6 +183,8 @@ Popup {
                     // second click in between builds on it and loses nothing.
                     property var pending: null
                     readonly property var servers: pending !== null ? pending : saved
+                    // the tunnel asks IPv4 servers first, and Proton's if the list has none
+                    readonly property int first: servers.findIndex(ip => ip.indexOf(":") < 0)
                     onSavedChanged: if (pending !== null && JSON.stringify(saved) === JSON.stringify(pending)) pending = null
                     function send(list) {
                         pending = list
@@ -171,13 +198,15 @@ Popup {
                     ToggleSwitch {
                         objectName: "dnsToggle"
                         checked: dnsRow.dns.enabled === true
-                        enabled: dnsRow.servers.length > 0
+                        enabled: dnsRow.first >= 0 || checked
                         onToggled: backend.setSetting("customDnsEnabled", checked)
                     }
                 }
                 Note {
-                    visible: dnsRow.servers.length === 0
-                    text: qsTr("Füge zuerst mindestens einen DNS-Server hinzu.")
+                    visible: dnsRow.first < 0
+                    text: dnsRow.servers.length === 0
+                          ? qsTr("Füge zuerst mindestens einen DNS-Server hinzu.")
+                          : qsTr("Füge auch eine IPv4-Adresse hinzu, sonst fragt der Tunnel weiter Protons DNS-Server.")
                 }
                 Repeater {
                     model: dnsRow.servers
@@ -185,7 +214,7 @@ Popup {
                         required property string modelData
                         required property int index
                         text: modelData
-                        sub: index === 0 ? qsTr("Wird zuerst gefragt") : ""
+                        sub: (backend.language, backend.dnsServerHint(modelData)) || (index === dnsRow.first ? qsTr("Wird zuerst gefragt") : "")
                         iconName: "globe"
                         onRemoved: dnsRow.send(dnsRow.servers.filter(x => x !== modelData))
                     }
@@ -196,7 +225,7 @@ Popup {
                     TextBox {
                         id: dnsField
                         Layout.fillWidth: true
-                        placeholderText: qsTr("z. B. 9.9.9.9 oder 2620:fe::fe")
+                        placeholderText: qsTr("z. B. 9.9.9.9")
                         onAccepted: addDns.clicked()
                         onTextChanged: dnsError.text = ""
                     }
@@ -214,7 +243,12 @@ Popup {
                         }
                     }
                 }
-                Text { id: dnsError; visible: text !== ""; color: Theme.redText; font.pixelSize: 12 }
+                Note {
+                    id: dnsError
+                    visible: text !== ""
+                    color: Theme.redText
+                    Connections { target: backend; function onLanguageChanged() { dnsError.text = "" } }
+                }
                 Note {
                     visible: dnsRow.servers.length > 0
                     text: backend.status.state === "connected"
@@ -236,8 +270,8 @@ Popup {
                 Row {
                     spacing: 4
                     Choice { label: qsTr("Aus"); selected: (dlg.s.netShield || 0) === 0; onPicked: backend.setSetting("netShield", 0) }
-                    Choice { label: qsTr("Malware"); selected: dlg.s.netShield === 1; onPicked: backend.setSetting("netShield", 1) }
-                    Choice { label: qsTr("Malware, Werbung und Tracker"); selected: dlg.s.netShield === 2; onPicked: backend.setSetting("netShield", 2) }
+                    Choice { label: qsTr("Malware"); selected: dlg.s.netShield === 1; enabled: !dlg.free; onPicked: backend.setSetting("netShield", 1) }
+                    Choice { label: qsTr("Malware, Werbung und Tracker"); selected: dlg.s.netShield === 2; enabled: !dlg.free; onPicked: backend.setSetting("netShield", 2) }
                 }
                 Warn { visible: dlg.free; text: qsTr("NetShield ist im kostenlosen Tarif nicht enthalten.") }
                 Note {
@@ -274,16 +308,19 @@ Popup {
             SettingsPage {
                 id: splitPage
                 readonly property var st: backend.splitTunneling
+                // Proton's service leaves programs that are running where they are, whatever changes meanwhile
+                readonly property bool unlocked: st.available === true && backend.status.state === "disconnected"
+                onUnlockedChanged: if (!unlocked) appPicker.close()
                 property var allApps: []
                 function appInfo(path) { return allApps.find(a => a.path === path) }
                 Component.onCompleted: allApps = backend.installedApps()
 
                 SettingRow {
                     title: qsTr("Split Tunneling")
-                    hint: qsTr("Bestimmte Apps oder Adressen am VPN vorbei schicken, oder nur sie hindurch.")
+                    hint: qsTr("Bestimmte Apps am VPN vorbei schicken, oder nur sie hindurch.")
                     ToggleSwitch {
                         checked: splitPage.st.enabled === true
-                        enabled: splitPage.st.available === true
+                        enabled: splitPage.unlocked
                         onToggled: backend.setSplitTunneling({ enabled: checked })
                     }
                 }
@@ -292,20 +329,29 @@ Popup {
                     text: dlg.free ? qsTr("Split Tunneling gibt es nur in den bezahlten Tarifen.")
                                    : qsTr("Protons Split-Tunneling-Dienst ist auf diesem System nicht verfügbar.")
                 }
+                Note {
+                    visible: splitPage.st.available === true
+                    text: (splitPage.unlocked ? "" : qsTr("Ändern geht nur ohne VPN-Verbindung: Trenne zuerst.") + " ")
+                          + qsTr("Starte Apps, die beim Verbinden schon offen sind, danach neu.")
+                }
                 Warn {
                     visible: splitPage.st.enabled === true && (dlg.s.killSwitch || 0) > 0
                     text: qsTr("Split Tunneling wirkt nicht, solange der Kill Switch an ist.")
                 }
+                Warn {
+                    visible: splitPage.st.enabled === true && protocolRow.current.splits === false
+                    text: qsTr("Split Tunneling wirkt nicht mit %1. Nimm WireGuard (UDP).").arg(protocolRow.current.label || "")
+                }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 14
-                    enabled: splitPage.st.enabled === true
-                    opacity: enabled ? 1 : 0.5
+                    enabled: splitPage.unlocked && splitPage.st.enabled === true
+                    opacity: enabled ? 1 : 0.7       // the buttons in it are dimmed themselves
 
                     SettingRow {
                         title: qsTr("Modus")
-                        hint: splitPage.st.mode === "include" ? qsTr("Nur die Apps und Adressen unten nutzen das VPN.")
-                                                              : qsTr("Die Apps und Adressen unten umgehen das VPN.")
+                        hint: splitPage.st.mode === "include" ? qsTr("Nur die Apps unten nutzen das VPN.")
+                                                              : qsTr("Die Apps unten umgehen das VPN.")
                         Choice { label: qsTr("Ausnehmen"); selected: splitPage.st.mode !== "include"; onPicked: backend.setSplitTunneling({ mode: "exclude" }) }
                         Choice { label: qsTr("Nur diese"); selected: splitPage.st.mode === "include"; onPicked: backend.setSplitTunneling({ mode: "include" }) }
                     }
@@ -328,46 +374,6 @@ Popup {
                             onRemoved: backend.setSplitTunneling({ apps: splitPage.st.apps.filter(a => a !== modelData) })
                         }
                     }
-                    Divider {}
-                    Heading { text: qsTr("IP-Adressen und Netze") }
-                    Repeater {
-                        model: splitPage.st.ipRanges || []
-                        delegate: ListRow {
-                            required property string modelData
-                            text: modelData
-                            iconName: "network-wired"
-                            onRemoved: backend.setSplitTunneling({ ipRanges: splitPage.st.ipRanges.filter(r => r !== modelData) })
-                        }
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        TextField {
-                            id: ipField
-                            Layout.fillWidth: true
-                            placeholderText: qsTr("z. B. 192.168.1.0/24 oder 10.0.0.5")
-                            placeholderTextColor: Theme.textFaint
-                            color: Theme.text
-                            font.pixelSize: 13
-                            background: Rectangle { radius: Theme.radius; color: Theme.field; border.color: ipField.activeFocus ? Theme.accent : "transparent"; implicitHeight: 34 }
-                            onAccepted: addIp.clicked()
-                            onTextChanged: ipError.text = ""
-                        }
-                        AppButton {
-                            id: addIp
-                            kind: "secondary"; text: qsTr("Hinzufügen"); implicitHeight: 34
-                            onClicked: {
-                                const err = backend.checkIpRange(ipField.text)
-                                if (err) { ipError.text = err; return }
-                                const list = (splitPage.st.ipRanges || []).slice()
-                                if (list.indexOf(ipField.text.trim()) < 0) list.push(ipField.text.trim())
-                                backend.setSplitTunneling({ ipRanges: list })
-                                ipField.text = ""
-                            }
-                        }
-                    }
-                    Text { id: ipError; visible: text !== ""; color: Theme.redText; font.pixelSize: 12 }
-                    Note { text: qsTr("Änderungen gelten sofort, auch bei laufender Verbindung.") }
                 }
 
                 Popup {
@@ -375,6 +381,7 @@ Popup {
                     parent: Overlay.overlay
                     anchors.centerIn: parent
                     modal: true
+                    closePolicy: Theme.closePolicy
                     width: 420
                     height: Math.min(dlg.height - 40, 520)
                     padding: 14
@@ -383,49 +390,41 @@ Popup {
                     contentItem: ColumnLayout {
                         spacing: 10
                         Text { text: qsTr("App auswählen"); color: Theme.text; font.pixelSize: 15 }
-                        TextField {
+                        TextBox {
                             id: appSearch
                             Layout.fillWidth: true
                             placeholderText: qsTr("Suchen")
-                            placeholderTextColor: Theme.textFaint
-                            color: Theme.text
-                            background: Rectangle { radius: Theme.radius; color: Theme.field; implicitHeight: 34 }
+                            Keys.onDownPressed: appList.enter()
                         }
-                        ListView {
+                        RowList {
+                            id: appList
                             Layout.fillWidth: true
                             Layout.fillHeight: true
-                            clip: true
-                            spacing: 1
-                            boundsBehavior: Flickable.StopAtBounds
-                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                             model: splitPage.allApps.filter(a => a.name.toLowerCase().includes(appSearch.text.toLowerCase()))
-                            delegate: Rectangle {
+                            delegate: ListEntry {
                                 id: arow
                                 required property var modelData
                                 readonly property bool chosen: (splitPage.st.apps || []).indexOf(modelData.path) >= 0
                                 width: ListView.view.width - 6
                                 height: 38
-                                radius: 7
-                                color: chosen ? Theme.rowSelected : aArea.containsMouse ? Theme.rowHover : "transparent"
+                                text: modelData.name
+                                color: chosen ? Theme.rowSelected : hovered ? Theme.rowHover : "transparent"
+                                Accessible.checkable: true
+                                Accessible.checked: chosen
+                                onClicked: {
+                                    const apps = (splitPage.st.apps || []).slice()
+                                    const i = apps.indexOf(modelData.path)
+                                    if (i >= 0) apps.splice(i, 1); else apps.push(modelData.path)
+                                    backend.setSplitTunneling({ apps: apps })
+                                }
                                 RowLayout {
                                     anchors.fill: parent
                                     anchors.leftMargin: 8
                                     anchors.rightMargin: 8
                                     spacing: 9
                                     Image { source: arow.modelData.icon ? "image://appicon/" + arow.modelData.icon : ""; sourceSize: Qt.size(40, 40); Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
-                                    Text { text: arow.modelData.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Text { textFormat: Text.PlainText; text: arow.modelData.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true }
                                     Text { visible: arow.chosen; text: "✓"; color: Theme.greenText; font.pixelSize: 15; font.bold: true }
-                                }
-                                MouseArea {
-                                    id: aArea
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    onClicked: {
-                                        const apps = (splitPage.st.apps || []).slice()
-                                        const i = apps.indexOf(arow.modelData.path)
-                                        if (i >= 0) apps.splice(i, 1); else apps.push(arow.modelData.path)
-                                        backend.setSplitTunneling({ apps: apps })
-                                    }
                                 }
                             }
                         }
@@ -467,6 +466,7 @@ Popup {
                                 color: Theme.text; font.pixelSize: 14; elide: Text.ElideRight; Layout.fillWidth: true
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 text: !wifiPage.w.ssid ? (wifiPage.net.kind ? qsTr("Kein WLAN, der WLAN-Schutz ist hier nicht zuständig.")
                                                                              : qsTr("Du bist gerade mit keinem Netz verbunden."))
                                       + (wifiPage.w.rule && wifiPage.w.rule.id ? " " + qsTr("Eine Regel unten gilt.") : "")
@@ -520,7 +520,7 @@ Popup {
                 id: leakPage
                 objectName: "leakPage"
                 readonly property var lt: backend.leakTest
-                Note { text: qsTr("Prüft, ob deine echte IP-Adresse, DNS-Anfragen, IPv6-Verkehr oder WebRTC am Tunnel vorbei nach draußen gelangen, welchen DNS-Server der Tunnel nutzt und ob der Kill Switch greift. Für WebRTC fragt die App wie ein Browser einen STUN-Server von Cloudflare oder Google.") }
+                Note { text: qsTr("Prüft, ob deine echte IP-Adresse, DNS-Anfragen, IPv6-Verkehr oder WebRTC am Tunnel vorbei nach draußen gelangen, welchen DNS-Server der Tunnel nutzt, ob dein Netz Verkehr umleitet und ob der Kill Switch greift. Für WebRTC fragt die App wie ein Browser einen STUN-Server von Cloudflare oder Google.") }
                 RowLayout {
                     spacing: 12
                     AppButton {
@@ -574,7 +574,7 @@ Popup {
                                 Layout.fillWidth: true
                                 spacing: 2
                                 Text { text: crow.modelData.title; color: Theme.text; font.pixelSize: 14 }
-                                Text { text: crow.modelData.detail; color: Theme.textMuted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                Text { textFormat: Text.PlainText; text: crow.modelData.detail; color: Theme.textMuted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                 AppButton {
                                     visible: (crow.modelData.url || "") !== ""
                                     Layout.topMargin: 4
@@ -590,7 +590,7 @@ Popup {
                         }
                     }
                 }
-                Text { visible: (leakPage.lt.error || "") !== ""; text: leakPage.lt.error || ""; color: Theme.redText; font.pixelSize: 12 }
+                Note { visible: text !== ""; text: leakPage.lt.error || ""; color: Theme.redText }
             }
 
             SpeedPage {}
@@ -599,6 +599,12 @@ Popup {
             SettingsPage {
                 id: histPage
                 readonly property var st: backend.stats
+                // the figures depend on today's date, also in a window that was closed or left open for days
+                Timer {
+                    interval: 60000; repeat: true; triggeredOnStart: true
+                    running: histPage.visible && backend.windowShown
+                    onTriggered: backend.statsChanged()
+                }
                 readonly property var days: st.days || []
                 readonly property real maxSeconds: Math.max(3600, ...days.map(d => d.seconds))
 
@@ -657,8 +663,9 @@ Popup {
                     Layout.fillWidth: true
                     Heading { text: qsTr("Letzte Verbindungen"); Layout.fillWidth: true }
                     AppButton {
-                        visible: (histPage.st.sessions || 0) > 0
+                        visible: (histPage.st.sessions || 0) > 0 || (backend.speedTest.results || []).length > 0 || (dlg.app.recents || []).length > 0
                         kind: "ghost"; iconName: "edit-clear-history"; text: qsTr("Verlauf löschen"); implicitHeight: 30
+                        ToolTip.visible: hovered; ToolTip.text: qsTr("Löscht Verbindungen, Geschwindigkeitstests und die Liste „Zuletzt“. „Beim Start verbinden“ nimmt dann den schnellsten Server, bis du wieder verbunden warst.")
                         onClicked: backend.clearHistory()
                     }
                 }
@@ -678,7 +685,7 @@ Popup {
                             anchors.rightMargin: 12
                             spacing: 10
                             CodeBadge { code: hrow.modelData.country; active: hrow.modelData.running }
-                            Text { text: hrow.modelData.server; color: Theme.text; font.pixelSize: 13; Layout.preferredWidth: 110; elide: Text.ElideRight }
+                            Text { textFormat: Text.PlainText; text: hrow.modelData.server; color: Theme.text; font.pixelSize: 13; Layout.preferredWidth: 110; elide: Text.ElideRight }
                             Text {
                                 text: new Date(hrow.modelData.start).toLocaleString(Qt.locale(Qt.uiLanguage), qsTr("ddd d. MMM, HH:mm"))
                                 color: Theme.textMuted; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight
@@ -708,7 +715,7 @@ Popup {
                             anchors.leftMargin: 10
                             anchors.rightMargin: 12
                             spacing: 10
-                            Text { text: srow.modelData.vpn ? srow.modelData.server : qsTr("Ohne VPN"); color: Theme.text; font.pixelSize: 13; Layout.preferredWidth: 110; elide: Text.ElideRight }
+                            Text { textFormat: Text.PlainText; text: srow.modelData.vpn ? srow.modelData.server : qsTr("Ohne VPN"); color: Theme.text; font.pixelSize: 13; Layout.preferredWidth: 110; elide: Text.ElideRight }
                             Text { text: new Date(srow.modelData.time).toLocaleString(Qt.locale(Qt.uiLanguage), qsTr("ddd d. MMM, HH:mm")); color: Theme.textMuted; font.pixelSize: 12; Layout.fillWidth: true }
                             Text {
                                 text: "↓ " + Math.round(srow.modelData.down) + "  ↑ " + Math.round(srow.modelData.up) + " Mbit/s · " + Math.round(srow.modelData.ping) + " ms"
@@ -762,33 +769,38 @@ Popup {
                     hint: qsTr("Legt %1 an: „apvc connect de“, „apvc pause 15“, „apvc status --short“ für ein Plasma-Widget.").arg(dlg.sys.cliPath)
                     ToggleSwitch { checked: dlg.sys.cli === true; onToggled: backend.setCli(checked) }
                 }
-                Text {
+                Note {
+                    visible: dlg.sys.cli === true && dlg.sys.cliInPath !== true
+                    text: qsTr("Das Terminal kennt den Befehl meist erst, wenn du dich neu angemeldet hast.")
+                }
+                Warn {
                     visible: dlg.sys.dbus !== true
                     text: qsTr("Die D-Bus-Schnittstelle ist nicht aktiv. Läuft die App ein zweites Mal?")
-                    color: Theme.amberText; font.pixelSize: 12
                 }
                 Divider {}
                 SettingRow {
                     title: qsTr("Tastenkürzel")
                     hint: qsTr("Verbindet oder trennt von überall. Klick auf das Kürzel, um ein anderes zu wählen.")
-                    Rectangle {
+                    Pressable {
                         id: keyBox
                         property bool recording: false
+                        takesKeys: recording
                         width: Math.max(110, keyText.implicitWidth + 24)
                         height: 30
                         radius: 7
-                        color: recording ? Theme.accentSoft : keyArea.containsMouse ? Theme.fieldHover : Theme.field
-                        border.color: recording ? Theme.accent : "transparent"
-                        Text {
-                            id: keyText
-                            anchors.centerIn: parent
-                            text: keyBox.recording ? qsTr("Tasten drücken …") : dlg.sys.shortcutText || "–"
-                            color: Theme.text; font.pixelSize: 12
+                        text: recording ? qsTr("Tasten drücken …") : dlg.sys.shortcutText || "–"
+                        Accessible.name: qsTr("Tastenkürzel") + ": " + text
+                        background: Rectangle {
+                            radius: keyBox.radius
+                            color: keyBox.recording ? Theme.accentSoft : keyBox.hovered ? Theme.fieldHover : Theme.field
+                            border.color: keyBox.recording ? Theme.accent : "transparent"
                         }
-                        MouseArea { id: keyArea; anchors.fill: parent; hoverEnabled: true; onClicked: { keyBox.recording = true; keyBox.forceActiveFocus() } }
+                        Text { id: keyText; anchors.centerIn: parent; text: keyBox.text; color: Theme.text; font.pixelSize: 12 }
+                        onClicked: { recording = true; if (!activeFocus) forceActiveFocus(Qt.MouseFocusReason) }
                         Keys.onPressed: event => {
                             if (!recording) return
                             event.accepted = true
+                            if (event.isAutoRepeat) return       // the Return that started this is still held
                             if (event.key === Qt.Key_Escape) { recording = false; return }
                             const isModifier = [Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_AltGr, Qt.Key_Super_L, Qt.Key_Super_R].indexOf(event.key) >= 0
                             if (isModifier) return
@@ -799,10 +811,10 @@ Popup {
                     }
                     ToggleSwitch { checked: dlg.sys.shortcutEnabled === true; onToggled: backend.setShortcutEnabled(checked); anchors.verticalCenter: parent.verticalCenter }
                 }
-                Text { visible: (dlg.sys.shortcutError || "") !== ""; text: dlg.sys.shortcutError || ""; color: Theme.redText; font.pixelSize: 12 }
+                Note { visible: text !== ""; text: dlg.sys.shortcutError || ""; color: Theme.redText }
                 Divider {}
                 SettingRow {
-                    title: qsTr("In die Taskleiste schließen")
+                    title: qsTr("In den Systembereich schließen")
                     hint: qsTr("Das Fenster schließt sich, die App läuft im Systembereich weiter.")
                     ToggleSwitch { checked: dlg.app.closeToTray === true; onToggled: backend.setAppConfig("closeToTray", checked) }
                 }
@@ -814,7 +826,7 @@ Popup {
                 }
                 Note {
                     visible: dlg.sys.autostart === true || dlg.sys.menuEntry === true
-                    text: qsTr("Autostart und Menüeintrag starten %1. Ziehst du den Ordner um, schalte beide aus und wieder ein.").arg(dlg.sys.runScript)
+                    text: qsTr("Autostart und Menüeintrag starten %1. Verschiebst du den Ordner, starte die App danach einmal von dort: Sie berichtigt beides.").arg(dlg.sys.runScript)
                     font.pixelSize: 11
                     color: Theme.textFaint
                 }
@@ -831,7 +843,7 @@ Popup {
                 SettingRow {
                     title: qsTr("Abmelden")
                     hint: qsTr("Trennt die VPN-Verbindung und meldet dich ab, auch in der offiziellen Proton-App.")
-                    AppButton { kind: "danger"; text: qsTr("Abmelden"); implicitHeight: 34; onClicked: { dlg.close(); backend.logout() } }
+                    AppButton { kind: "danger"; text: qsTr("Abmelden"); implicitHeight: 34; onClicked: { dlg.close(); dlg.logoutRequested() } }
                 }
                 Item { implicitHeight: 40 }
                 Text {
@@ -850,6 +862,7 @@ Popup {
         anchors.margins: 10
         kind: "ghost"
         iconName: "window-close"
+        Accessible.name: qsTr("Schließen")
         implicitHeight: 32
         leftPadding: 7
         rightPadding: 7

@@ -8,18 +8,23 @@ import os
 import signal
 import time
 import sys
+from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QSurfaceFormat, QAction
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QSurfaceFormat, QAction, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import trayicon
+from . import i18n, memory, trayicon
 from .backend import Backend
-from .i18n import tr, N_
+from .config import AppConfig
+from .desktop import DBUS_NAME, DEMO_DBUS_NAME
+from .i18n import tr
+from .naming import APP_ID, APP_NAME
+from .states import shown_state, state_label
 
 QML_DIR = Path(__file__).parent / "qml"
 
@@ -74,31 +79,38 @@ def register_image_providers(engine):
     engine.addImageProvider("appicon", AppIconProvider())
 
 
+def _menu_text(name: str) -> str:
+    """A name for a menu entry, shown as it is. Qt turns the first & into the _ that marks the
+    shortcut letter in the tray's D-Bus menu, where __ stands for a real _."""
+    return name.replace("_", "__").replace("&", "&&", 1)
+
+
 class Tray:
     """System tray icon with a native menu (shown by Plasma's system tray)."""
 
-    STATE_LABEL = {
-        "connected": N_("Geschützt"), "connecting": N_("Verbinde …"), "disconnecting": N_("Trenne …"),
-        "error": N_("Fehler"), "disconnected": N_("Nicht geschützt"),
-        "reconnecting": N_("Unterbrochen, verbinde neu …"), "paused": N_("Pausiert"),
-    }
+    MAX_ENTRIES = 6       # profiles or lists in the menu itself, the others go into a submenu
 
-    def __init__(self, backend: Backend, app: QApplication, window=None):
+    def __init__(self, backend: Backend, window=None, missed=()):
+        """missed: messages from before there was a tray, as (kind, text)."""
         self._backend = backend
-        self._app = app
         self._window = window
         self._tray = QSystemTrayIcon()
         self._menu = QMenu()
+        # refilled by every refresh: QMenu.clear() does not free submenus
+        self._pause_menu = QMenu(self._menu)
+        self._more_profiles = QMenu(self._menu)
+        self._more_lists = QMenu(self._menu)
         self._tray.setContextMenu(self._menu)
         self._tray.activated.connect(self._on_activated)
-        backend.statusChanged.connect(self.refresh)
+        backend.coverageChanged.connect(self.refresh)      # comes with every change of the status, too
         backend.favoritesChanged.connect(self.refresh)
         backend.appConfigChanged.connect(self.refresh)
         backend.countriesChanged.connect(self.refresh)
-        backend.wifiChanged.connect(self.refresh)
         backend.message.connect(self._on_message)
         self.refresh()
         self._tray.show()
+        for kind, text in missed:
+            self._on_message(kind, text)
 
     def _on_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -106,29 +118,24 @@ class Tray:
 
     def _on_message(self, kind, text):
         # Drops and reconnects matter even when the window is closed to the tray.
-        if kind in ("warning", "error", "wifi") or text == tr("Verbindung wiederhergestellt."):
-            if self._window is None or not self._window.isVisible():
-                icon = (QSystemTrayIcon.MessageIcon.Warning if kind != "info"
+        if kind != "info":
+            # A minimised or covered window still counts as visible, an active one is in use.
+            if self._window is None or not self._window.isActive():
+                text = text.replace("<", "‹")     # read as markup: a Wi-Fi name must not become a link
+                icon = (QSystemTrayIcon.MessageIcon.Warning if kind != "restored"
                         else QSystemTrayIcon.MessageIcon.Information)
                 self._tray.showMessage("Advanced Client for Proton VPN", text, icon, 6000)
 
     def refresh(self):
         status = self._backend.status
-        state = status["state"]
-        retrying = state == "error" and status.get("reconnectAt", 0) > 0
-        paused_until = status.get("pausedUntil", 0)
-        if retrying:
-            state = "reconnecting"
-        elif paused_until and state == "disconnected":
-            state = "paused"
-        kind = {"connected": "on", "connecting": "wait", "reconnecting": "wait",
-                "disconnecting": "wait", "paused": "wait"}.get(state, "off")
-        self._tray.setIcon(trayicon.icon(kind))
+        state, coverage = shown_state(status), self._backend.coverage
+        self._tray.setIcon(trayicon.icon("on" if coverage == "full" else "off" if state in ("disconnected", "error")
+                                         else "wait"))
 
         if state == "paused":
-            label = tr("Pausiert bis {time}", time=time.strftime("%H:%M", time.localtime(paused_until / 1000)))
+            label = tr("Pausiert bis {time}", time=time.strftime("%H:%M", time.localtime(status["pausedUntil"] / 1000)))
         else:
-            label = tr(self.STATE_LABEL[state]) if state in self.STATE_LABEL else state
+            label = state_label(state, coverage)
         if state in ("connected", "connecting", "reconnecting") and status.get("server"):
             label += f" · {status['server']}"
         self._tray.setToolTip(f"Advanced Client for Proton VPN – {label}")
@@ -149,7 +156,7 @@ class Tray:
         elif state in ("connected", "connecting"):
             m.addAction(QIcon.fromTheme("network-disconnect"), tr("Trennen"), self._backend.disconnect)
             if state == "connected":
-                pause = m.addMenu(QIcon.fromTheme("media-playback-pause"), tr("Pausieren"))
+                pause = self._submenu(self._pause_menu, "media-playback-pause", tr("Pausieren"))
                 for minutes in (5, 15, 60):
                     pause.addAction(tr("{n} Minuten", n=minutes) if minutes < 60 else tr("1 Stunde"),
                                     lambda m_=minutes: self._backend.pause(m_))
@@ -161,25 +168,10 @@ class Tray:
                 # disconnecting is the way to lift it.
                 m.addAction(QIcon.fromTheme("network-disconnect"), tr("Trennen"), self._backend.disconnect)
 
-        profiles = self._backend.profiles
-        if profiles:
-            m.addSeparator()
-            title = m.addAction(tr("Profile"))
-            title.setEnabled(False)
-            for profile in profiles[:6]:
-                act = QAction(QIcon.fromTheme(profile.get("icon") or "bookmarks"), profile["name"], m)
-                act.triggered.connect(lambda _=False, pid=profile["id"]: self._backend.connectProfile(pid))
-                m.addAction(act)
-
-        lists = self._backend.serverLists
-        if lists:
-            m.addSeparator()
-            title = m.addAction(tr("Serverlisten"))
-            title.setEnabled(False)
-            for item in lists[:6]:
-                act = QAction(QIcon.fromTheme(item.get("icon") or "view-list-details"), item["name"], m)
-                act.triggered.connect(lambda _=False, lid=item["id"]: self._backend.connectList(lid))
-                m.addAction(act)
+        self._add_group(tr("Profile"), self._backend.profiles, "bookmarks",
+                        self._backend.connectProfile, self._more_profiles)
+        self._add_group(tr("Serverlisten"), self._backend.serverLists, "view-list-details",
+                        self._backend.connectList, self._more_lists)
 
         names = {c["code"]: c["name"] for c in self._backend.countries}
         codes = []
@@ -191,7 +183,7 @@ class Tray:
             title = m.addAction(tr("Favoriten und zuletzt genutzt"))
             title.setEnabled(False)
             for code in codes[:8]:
-                act = QAction(f"{names[code]}", m)
+                act = QAction(_menu_text(names[code]), m)
                 if status.get("countryCode") == code and state == "connected":
                     act.setCheckable(True)
                     act.setChecked(True)
@@ -200,7 +192,86 @@ class Tray:
 
         m.addSeparator()
         m.addAction(QIcon.fromTheme("window"), tr("Fenster öffnen"), self._backend.requestShowWindow)
-        m.addAction(QIcon.fromTheme("application-exit"), tr("Beenden"), self._app.quit)
+        m.addAction(QIcon.fromTheme("application-exit"), tr("Beenden"), self._backend.requestQuit)
+
+    def _submenu(self, menu, icon, text):
+        menu.clear()
+        menu.setIcon(QIcon.fromTheme(icon))
+        menu.setTitle(text)
+        self._menu.addMenu(menu)
+        return menu
+
+    def _add_group(self, title, items, icon, connect, more):
+        """Profiles or server lists: the first ones in the menu itself, the others in the submenu `more`."""
+        if not items:
+            return
+        menu = self._menu
+        menu.addSeparator()
+        menu.addAction(title).setEnabled(False)
+        for i, item in enumerate(items):
+            if i == self.MAX_ENTRIES:
+                menu = self._submenu(more, "view-more-symbolic", tr("Weitere"))
+            menu.addAction(QIcon.fromTheme(item.get("icon") or icon), _menu_text(item["name"]),
+                           lambda item_id=item["id"]: connect(item_id))
+
+
+class WindowWatcher(QObject):
+    """Tells the interface whether its window can be seen. On Wayland a window that was minimised, or
+    is on another desktop, still has the visibility "windowed": it is only no longer exposed."""
+
+    def __init__(self, window, backend):
+        super().__init__(window)
+        self._window, self._backend = window, backend
+        self._tidy = QTimer(self)       # once the closed window has let go of its pictures
+        self._tidy.setSingleShot(True)
+        self._tidy.setInterval(3000)
+        self._tidy.timeout.connect(memory.give_back)
+        window.installEventFilter(self)
+        window.visibilityChanged.connect(self._look)
+        self._look()
+
+    def _look(self, *_):
+        w = self._window
+        shown = w.isExposed() and w.visibility() not in (QWindow.Visibility.Hidden, QWindow.Visibility.Minimized)
+        self._backend.set_window_shown(shown)
+        if shown:
+            self._tidy.stop()
+        else:
+            self._tidy.start()
+
+    def eventFilter(self, _window, event):
+        if event.type() == QEvent.Type.Expose:
+            self._look()
+        return False
+
+
+class LateTray(QObject):
+    """At login the panel may come up after the app: looks for it for a while and
+    keeps the messages of that time."""
+    found = Signal()
+    given_up = Signal()
+
+    def __init__(self, backend, parent=None, interval_ms=1000, looks=30):
+        super().__init__(parent)
+        self.missed = deque(maxlen=10)
+        self._backend = backend
+        self._backend.message.connect(self._keep)
+        self._looks = looks
+        self._timer = QTimer(self)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self._look)
+        self._timer.start()
+
+    def _keep(self, kind, text):
+        self.missed.append((kind, text))
+
+    def _look(self):
+        self._looks -= 1
+        available = QSystemTrayIcon.isSystemTrayAvailable()
+        if available or self._looks <= 0:
+            self._timer.stop()
+            self._backend.message.disconnect(self._keep)
+            (self.found if available else self.given_up).emit()
 
 
 def main(argv=None):
@@ -215,17 +286,18 @@ def main(argv=None):
     from . import diagnostics
     diagnostics.install(args.debug)   # keeps recent log lines for the Diagnose page
 
+    memory.set_up()
+
     fmt = QSurfaceFormat.defaultFormat()
     fmt.setSamples(4)   # smooth map edges and arcs
     QSurfaceFormat.setDefaultFormat(fmt)
 
     if args.demo:
         # `APVC_DBUS_NAME=io.github.apvc.Demo apvc status` talks to the demo
-        os.environ.setdefault("APVC_DBUS_NAME", "io.github.apvc.Demo")
+        os.environ.setdefault("APVC_DBUS_NAME", DEMO_DBUS_NAME)
     # one instance only (the demo counts separately): a second start shows the
     # running one's window and ends, before it touches settings or the VPN
     from . import single
-    from .desktop import DBUS_NAME
     bus_name = os.environ.get("APVC_DBUS_NAME", DBUS_NAME)
     instance_lock = single.acquire(bus_name)  # held until the process ends
     if instance_lock is None or single.name_taken(bus_name):
@@ -238,9 +310,10 @@ def main(argv=None):
             return 0
         if outcome == "failed":
             print("Already running, but it does not answer on D-Bus.", file=sys.stderr)
+            i18n.set_language(AppConfig().get("language"))
+            single.notify(APP_NAME, tr("Die App läuft schon, antwortet aber nicht. Beende sie und starte sie neu."))
             return 1
 
-    from .naming import APP_ID, APP_NAME
     QApplication.setApplicationName(APP_ID)
     QApplication.setApplicationDisplayName(APP_NAME)
     QApplication.setOrganizationName(APP_ID)
@@ -257,7 +330,6 @@ def main(argv=None):
 
     history = config = latency = None
     if args.demo:
-        from .config import AppConfig
         from .demo_service import DemoService
         from .history import demo_history
         service = DemoService()
@@ -270,7 +342,6 @@ def main(argv=None):
         service = ProtonService()
 
     backend = Backend(service, config=config, history=history, latency=latency)
-    from . import i18n
     backend.apply_language()
     translator = i18n.qt_translator()
     app.installTranslator(translator)
@@ -287,22 +358,41 @@ def main(argv=None):
     ctx = engine.rootContext()
     ctx.setContextProperty("backend", backend)
     ctx.setContextProperty("trayAvailable", tray_ok)
-    ctx.setContextProperty("startHidden", bool(args.hidden and tray_ok))
+    ctx.setContextProperty("startHidden", args.hidden)
     engine.load(QUrl.fromLocalFile(str(QML_DIR / "Main.qml")))
     if not engine.rootObjects():
         return 1
 
-    tray = Tray(backend, app, engine.rootObjects()[0]) if tray_ok else None  # noqa: F841 (kept alive)
+    window = engine.rootObjects()[0]
+    # in the tray, the window keeps nothing on the graphics card and no copy of the map
+    window.setPersistentSceneGraph(False)
+    window.setPersistentGraphics(False)
+    WindowWatcher(window, backend)
+    trays = []      # kept alive
+
+    def show_tray(missed=()):
+        trays.append(Tray(backend, window, missed))
+        ctx.setContextProperty("trayAvailable", True)
+
+    if tray_ok:
+        show_tray()
+    else:
+        late_tray = LateTray(backend, app)
+        late_tray.found.connect(lambda: show_tray(late_tray.missed))
+        if args.hidden:
+            late_tray.given_up.connect(window.show)     # no tray on this desktop: don't run unseen
 
     # SIGTERM (logout, shutdown, kill) and SIGHUP end the app as cleanly as Ctrl+C,
-    # so the running session reaches the history and the service is stopped.
+    # so the running session reaches the history and the service is stopped. Queued, because
+    # Qt ignores a quit() from before its event loop runs.
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda *_: app.quit())
+        signal.signal(sig, lambda *_: QTimer.singleShot(0, app.quit))
     # Python runs signal handlers only when the interpreter gets control, which
     # Qt's event loop does not give it by itself: wake it up once a second.
     wake = QTimer()
     wake.timeout.connect(lambda: None)
     wake.start(1000)
+    backend.quitRequested.connect(app.quit)
     app.aboutToQuit.connect(backend.shutdown)
     service.start()
     backend.start_system_integration(shortcut=True)
