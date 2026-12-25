@@ -166,10 +166,15 @@ dieselben Einstellungen und dieselbe Verbindung.
   gemeinsam mit der offiziellen App.
 - **Was NetShield blockiert hat**: Werbung, Tracker und Malware für diese Verbindung, heute,
   7 Tage und insgesamt, mit einem Balken je Tag. Auf Wunsch auch die blockierten Adressen, mit
-  Häufigkeit und Uhrzeit. Dafür liest die App die Namensanfragen deines Rechners mit, deshalb
+  Art, Häufigkeit und Uhrzeit. Die Art bestimmt Proton: Auch große Werbenetze stehen dort auf der
+  Malware-Liste. Für diese Liste liest die App die Namensanfragen deines Rechners mit, deshalb
   fragt Linux nach jedem Start der App nach dem Administratorpasswort. Es braucht ein neueres
   `systemd-resolved`; was ein Browser über eigenes verschlüsseltes DNS nachschlägt, fehlt.
   Beides ist ab Werk aus.
+
+| Was NetShield blockiert hat | Blockierte Adressen |
+|---|---|
+| <img src="screenshots/netshield.png" alt="Werbung, Tracker und Malware der letzten 7 Tage mit einem Balken je Tag" width="420"> | <img src="screenshots/blocked-addresses.png" alt="Liste der blockierten Adressen mit Art, Häufigkeit und Uhrzeit" width="420"> |
 
 ### Passt in den Desktop
 

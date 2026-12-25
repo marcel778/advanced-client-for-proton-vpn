@@ -158,10 +158,14 @@ same account, settings and connection.
 - **NetShield**, **Kill Switch**, **VPN Accelerator**, **Port Forwarding** and **Moderate NAT**,
   shared with the official app.
 - **What NetShield has blocked**: ads, trackers and malware for this connection, today, 7 days and
-  in total, with a bar per day. If you like, also the blocked addresses, with how often and when.
-  For these the app listens to the name lookups of your computer, so Linux asks for the
+  in total, with a bar per day. If you like, also the blocked addresses, with kind, how often and
+  when. The kind is Proton's: large ad networks are on its malware list too. For this list the app listens to the name lookups of your computer, so Linux asks for the
   administrator password after each start of the app. It needs a recent `systemd-resolved`; names
   that a browser looks up through its own encrypted DNS do not appear. Both are off by default.
+
+| What NetShield has blocked | Blocked addresses |
+|---|---|
+| <img src="screenshots/netshield.png" alt="Ads, trackers and malware of the last 7 days with a bar per day" width="420"> | <img src="screenshots/blocked-addresses.png" alt="List of the blocked addresses with kind, how often and when" width="420"> |
 
 ### Fits into the desktop
 

@@ -64,13 +64,13 @@ class NetshieldLog:
         last = stored.get("last")
         self._last = ((last["source"], _counts(last.get("counts")))
                       if isinstance(last, dict) and isinstance(last.get("source"), str) else ("", None))
-        self._names = {}       # name: [how often, when last (epoch s)], the latest at the end
+        self._names = {}       # name: [how often, when last (epoch s), kind], the latest at the end
         names = self._load(self._names_path).get("names")
         for entry in names[-MAX_NAMES:] if isinstance(names, list) else ():
-            if isinstance(entry, list) and len(entry) == 3 and isinstance(entry[0], str):
+            if isinstance(entry, list) and len(entry) == 4 and isinstance(entry[0], str):
                 count, last = number(entry[1], 0), number(entry[2], -1)
                 if count >= 1 and 0 <= last < MAX_TIME:
-                    self._names[entry[0]] = [int(count), last]
+                    self._names[entry[0]] = [int(count), last, entry[3] if entry[3] in KINDS else ""]
 
     def _load(self, path) -> dict:
         if path is None:
@@ -110,12 +110,12 @@ class NetshieldLog:
         return any(gain)
 
     def add_names(self, names: dict):
-        """names: {name: (how often, when last)}"""
-        for name, (count, last) in names.items():
-            before, seen = self._names.pop(name, (0, 0))
+        """names: {name: (how often, when last, kind)}"""
+        for name, (count, last, kind) in names.items():
+            before, seen, _ = self._names.pop(name, (0, 0, ""))
             if before and 0 <= last - seen < SAME_LOOKUP:
                 count -= 1       # its other half came with the delivery before
-            self._names[name] = [before + count, last]
+            self._names[name] = [before + count, last, kind]
         while len(self._names) > MAX_NAMES:
             del self._names[next(iter(self._names))]
         self._changed.add(NAMES_FILE)
@@ -182,8 +182,8 @@ class NetshieldLog:
         entries = reversed(self._names.items())
         if by_count:
             entries = sorted(entries, key=lambda e: -e[1][0])
-        return [{"name": name, "count": count, "time": int(last * 1000)}
-                for name, (count, last) in islice(entries, limit)]
+        return [{"name": name, "count": count, "time": int(last * 1000), "kind": kind}
+                for name, (count, last, kind) in islice(entries, limit)]
 
 
 def _delete(path):

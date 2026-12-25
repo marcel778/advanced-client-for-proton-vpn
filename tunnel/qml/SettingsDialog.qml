@@ -275,6 +275,7 @@ Popup {
                     : counting && backend.netshield.available === true ? backend.netshield : null
                 readonly property int namesCount: backend.blockedNames.count
                 property var names: []
+                readonly property var kindNames: ({ ads: qsTr("Werbung"), trackers: qsTr("Tracker"), malware: qsTr("Malware") })
                 function listNames() { names = namesCount > 0 ? backend.listBlockedNames(byCount, shownNames) : [] }
                 onVisibleChanged: listNames()
                 onByCountChanged: listNames()
@@ -417,7 +418,7 @@ Popup {
                         delegate: Rectangle {
                             id: nrow
                             required property int index
-                            readonly property var entry: shieldPage.names[index] || ({ name: "", count: 0, time: 0 })
+                            readonly property var entry: shieldPage.names[index] || ({ name: "", count: 0, time: 0, kind: "" })
                             Layout.fillWidth: true
                             implicitHeight: 32
                             radius: 7
@@ -428,6 +429,7 @@ Popup {
                                 anchors.rightMargin: 12
                                 spacing: 10
                                 Text { textFormat: Text.PlainText; text: nrow.entry.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideLeft; Layout.fillWidth: true }
+                                Text { text: shieldPage.kindNames[nrow.entry.kind] || ""; color: Theme.textMuted; font.pixelSize: 12 }
                                 Text { text: qsTr("%1 ×").arg(Theme.formatCount(nrow.entry.count)); color: Theme.text; font.pixelSize: 12 }
                                 Text {
                                     text: new Date(nrow.entry.time).toLocaleString(Qt.locale(Qt.uiLanguage), qsTr("ddd d. MMM, HH:mm"))
@@ -444,7 +446,7 @@ Popup {
                 }
                 Note {
                     visible: shieldPage.namesCount > 0
-                    text: qsTr("Die App merkt sich die letzten %1 Adressen. Proton verrät nicht, ob eine zu Werbung, Trackern oder Malware gehört. Es fehlt, was ein Programm über eigenes verschlüsseltes DNS nachschlägt.").arg(500)
+                    text: qsTr("Die App merkt sich die letzten %1 Adressen. Die Art bestimmt Proton: Auch große Werbenetze stehen dort auf der Malware-Liste. Es fehlt, was ein Programm über eigenes verschlüsseltes DNS nachschlägt.").arg(500)
                 }
             }
 

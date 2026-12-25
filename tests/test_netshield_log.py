@@ -19,12 +19,21 @@ from tunnel.demo_service import DemoService
 from tunnel.history import History
 from tunnel.latency import LatencyStore
 from tunnel.netshield_log import MAX_DAYS, MAX_NAMES, NetshieldLog
+from tunnel.netshield_stats import parse_stats
 
 SOA = [{"rr": {"key": {"class": 1, "type": 6, "name": "com"}}, "raw": "", "ifindex": 2}]
 
 
+def note(code="2a"):
+    """What Proton's DNS server adds for a blocked name, as systemd-resolved 259 passes it on."""
+    return [{"rr": {"key": {"class": 1, "type": 16, "name": "explanation.invalid"}, "items": [f"Proton DNSBL/{code}"]},
+             "raw": "C2V4cGxhbmF0aW9uB2ludmFsaWQAABAAAQAAKjAAEA9Qcm90b24gRE5TQkwvMWI=", "ifindex": 2}]
+
+
 def lookup(name, kind=1, **more):
-    return {"state": "rcode-failure", "rcode": 3, "question": [{"class": 1, "type": kind, "name": name}], **more}
+    """A blocked one, unless answer says something else."""
+    return {"state": "rcode-failure", "rcode": 3, "question": [{"class": 1, "type": kind, "name": name}],
+            "answer": note(), **more}
 
 
 def numbers(ads, trackers=0, malware=0):
@@ -77,7 +86,7 @@ class FiguresTest(Folder):
             log = NetshieldLog(self.folder)
             for i in range(120):               # an hour
                 log.count("a", numbers(i))
-                log.add_names({"ads.example.com": (1, time.time())})
+                log.add_names({"ads.example.com": (1, time.time(), "trackers")})
         self.assertLessEqual(write.call_count, 26)
         self.assertGreaterEqual(write.call_count, 8)
         self.assertEqual({p.name: p.stat().st_mode & 0o777 for p in self.folder.iterdir()},
@@ -90,18 +99,19 @@ class FiguresTest(Folder):
                      json.dumps({**good, "last": {"source": "a", "counts": None}})):
             with self.subTest(text):
                 (self.folder / "netshield.json").write_text(text)
-                (self.folder / "netshield-names.json").write_text('{"names": [["a.b", 1, 5], ["c", 1], 4, [1, 1, 1], ["d.e", 0, 1], ["f.g", 1, NaN]]}')
+                (self.folder / "netshield-names.json").write_text('{"names": [["a.b", 1, 5, "ads"], ["c", 1], 4, [1, 1, 1, ""], ["d.e", 0, 1, ""], ["f.g", 1, NaN, ""], ["h.i", 1, 4, []]]}')
                 with self.assertLogs("tunnel.netshield_log") if text in ("[]", "{") else mock.MagicMock():
                     log = NetshieldLog(self.folder)
                 self.assertEqual(len(log.damaged), text in ("[]", "{"))
                 log.summary()
                 log.count("a", numbers(1))
-                self.assertEqual(log.names(), [{"name": "a.b", "count": 1, "time": 5000}])
+                self.assertEqual(log.names(), [{"name": "h.i", "count": 1, "time": 4000, "kind": ""},
+                                               {"name": "a.b", "count": 1, "time": 5000, "kind": "ads"}])
 
     def test_deleting(self):
         log = NetshieldLog(self.folder)
         log.count("a", numbers(5))
-        log.add_names({"ads.example.com": (1, 5.0)})
+        log.add_names({"ads.example.com": (1, 5.0, "trackers")})
         log.save()
         log.clear_numbers()
         self.assertEqual((log.summary()["total"]["sum"], log.summary()["since"]), (0, 0))
@@ -130,13 +140,13 @@ class NamesTest(Folder):
     def test_names_have_a_limit_and_an_order(self):
         log = NetshieldLog(self.folder)
         for i in range(MAX_NAMES + 50):
-            log.add_names({f"n{i}.example.com": (1, 1000.0 + i)})
-        log.add_names({"n100.example.com": (2, 9000.0)})
+            log.add_names({f"n{i}.example.com": (1, 1000.0 + i, "trackers")})
+        log.add_names({"n100.example.com": (2, 9000.0, "ads")})
         names = log.names()
         self.assertEqual(len(names), MAX_NAMES)
-        self.assertEqual(names[0], {"name": "n100.example.com", "count": 3, "time": 9000000})
+        self.assertEqual(names[0], {"name": "n100.example.com", "count": 3, "time": 9000000, "kind": "ads"})
         self.assertEqual([n["name"] for n in log.names(limit=2)], ["n100.example.com", f"n{MAX_NAMES + 49}.example.com"])
-        log.add_names({"late.example.com": (1, 9500.0)})
+        log.add_names({"late.example.com": (1, 9500.0, "trackers")})
         self.assertEqual([n["name"] for n in log.names(True, 2)], ["n100.example.com", "late.example.com"])
         names = log.names()
         self.assertNotIn("n49.example.com", [n["name"] for n in names])
@@ -144,15 +154,23 @@ class NamesTest(Folder):
         self.assertEqual(NetshieldLog(self.folder).names(), names)
 
     def test_what_counts_as_blocked(self):
-        for message, name in (
-                (lookup("Ads.Example.com."), "ads.example.com"), (lookup("ads.example.com", 28), "ads.example.com"),
-                (lookup("ads.example.com", 65, answer=[]), "ads.example.com"),
-                (lookup("typo.example.com", answer=SOA), ""), (lookup("ads.example.com", 16), ""),
-                (lookup("printer"), ""), (lookup("nas.fritz.box"), ""), (lookup("1.0.168.192.in-addr.arpa"), ""),
-                ({**lookup("a.example.com"), "rcode": 2}, ""), ({"state": "success", "question": [{"type": 1, "name": "a.b"}]}, ""),
-                ({"state": "timeout"}, ""), ({"ready": True}, "")):
+        no = ("", "")
+        for message, expected in (
+                (lookup("Ads.Example.com."), ("ads.example.com", "ads")), (lookup("a.example.com", 28), ("a.example.com", "ads")),
+                (lookup("a.example.com", 65, answer=note("1b")), ("a.example.com", "malware")),
+                (lookup("a.example.com", answer=SOA + note("2b")), ("a.example.com", "trackers")),
+                (lookup("a.example.com", answer=note("3a")), ("a.example.com", "")),       # adult content: not asked for here
+                (lookup("typo.example.com", answer=SOA), no), (lookup("a.example.com", answer=[]), no),
+                (lookup("a.example.com", answer=[{"rr": {"key": {"type": 16}, "items": None}}, {}]), no),
+                (lookup("own-note.example.com", 16, state="success", rcode=0), no),
+                ({"state": "rcode-failure", "answer": note()}, no), ({"state": "timeout"}, no), ({"ready": True}, no)):
             with self.subTest(message):
-                self.assertEqual(blocked_name(message), name)
+                self.assertEqual(blocked_name(message), expected)
+
+    def test_the_same_kinds_as_the_counter(self):
+        for code, kind in blocked_names.KIND_OF.items():
+            self.assertEqual(parse_stats({"status": {"features-statistics": {"netshield-level": {f"DNSBL/{code}": 7}}}})[kind], 7)
+        self.assertEqual(set(blocked_names.KIND_OF.values()), set(netshield_log.KINDS))
 
 
 class ListeningTest(Folder):
@@ -176,7 +194,7 @@ class ListeningTest(Folder):
             writer.close()
 
         def on_names(names):
-            for name, (count, _) in names.items():
+            for name, (count, _, _) in names.items():
                 got[name] = got.get(name, 0) + count
 
         async def main():
@@ -200,7 +218,7 @@ class ListeningTest(Folder):
 
     def test_reports(self):
         messages = [self.ready, self.report("ads.example.com"), self.report("ads.example.com", 28),
-                    self.report("typo.example.com", answer=SOA), self.report("b.example.com"),
+                    self.report("typo.example.com", answer=SOA), self.report("b.example.com", answer=note("1b")),
                     {"parameters": {"state": "success", "rcode": 0}, "continues": True}, None]
         self.assertEqual(self.listen(messages), (["asking", "running", "off"], {"ads.example.com": 1, "b.example.com": 1}, [True]))
         self.assertEqual(self.listen(messages, filtering=lambda: False)[1], {})
@@ -237,16 +255,16 @@ class ListeningTest(Folder):
 
         async def flood():
             for i in range(blocked_names.MAX_WAITING * 4):
-                waiting._note(f"n{i}.example.com")
+                waiting._note(f"n{i}.example.com", "ads")
             self.assertEqual(len(waiting._waiting), blocked_names.MAX_WAITING)
             await waiting.stop()
         asyncio.run(flood())
 
     def test_both_halves_in_two_deliveries_are_one_attempt(self):
         log = NetshieldLog()
-        log.add_names({"a.example.com": (1, 100.0)})
-        log.add_names({"a.example.com": (1, 100.5)})
-        log.add_names({"a.example.com": (1, 200.0)})
+        log.add_names({"a.example.com": (1, 100.0, "trackers")})
+        log.add_names({"a.example.com": (1, 100.5, "trackers")})
+        log.add_names({"a.example.com": (1, 200.0, "trackers")})
         self.assertEqual(log.names()[0]["count"], 2)
 
 
@@ -272,7 +290,7 @@ class BackendTest(Folder):
         self.assertEqual(b.netshieldLog["total"]["sum"], 0)
 
     def test_nothing_is_kept_after_the_list_was_switched_off(self):
-        b, late = self.backend, {"late.example.com": (1, 5.0)}
+        b, late = self.backend, {"late.example.com": (1, 5.0, "trackers")}
         b.add_blocked_names(late)
         self.assertEqual(b.blockedNames, {"state": "off", "count": 0})
         b.setNetshieldNames(True)

@@ -661,7 +661,7 @@
  "%1 ×": "%1 ×",
  "ddd d. MMM, HH:mm": "ddd d MMM, HH:mm",
  "Mehr zeigen": "Mostrar más",
- "Die App merkt sich die letzten %1 Adressen. Proton verrät nicht, ob eine zu Werbung, Trackern oder Malware gehört. Es fehlt, was ein Programm über eigenes verschlüsseltes DNS nachschlägt.": "La app guarda las últimas %1 direcciones. Proton no indica si una es de anuncios, rastreadores o malware. Faltan los nombres que un programa consulta con su propio DNS cifrado.",
+ "Die App merkt sich die letzten %1 Adressen. Die Art bestimmt Proton: Auch große Werbenetze stehen dort auf der Malware-Liste. Es fehlt, was ein Programm über eigenes verschlüsseltes DNS nachschlägt.": "La app guarda las últimas %1 direcciones. El tipo lo decide Proton: las grandes redes de anuncios también están en su lista de malware. Faltan los nombres que un programa consulta con su propio DNS cifrado.",
  "Bestimmte Apps am VPN vorbei schicken, oder nur sie hindurch.": "Enviar ciertas apps por fuera de la VPN, o solo ellas por la VPN.",
  "Split Tunneling gibt es nur in den bezahlten Tarifen.": "El split tunneling solo está disponible en los planes de pago.",
  "Protons Split-Tunneling-Dienst ist auf diesem System nicht verfügbar.": "El servicio de split tunneling de Proton no está disponible en este sistema.",

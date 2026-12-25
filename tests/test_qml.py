@@ -552,11 +552,11 @@ class QmlTest(InterfaceCase):
             for name in ("Zahlen löschen", "Liste löschen", "Mitlesen starten"):
                 self.assertIsNone(self.button(name))
             b.update_netshield(source="a", available=False, ads=5, trackers=2, malware=0)
-            b.add_blocked_names({f"n{i}.example.com": (i, 1000.0 + i) for i in range(1, 31)})
+            b.add_blocked_names({f"n{i}.example.com": (i, 1000.0 + i, "ads") for i in range(1, 31)})
             self.draw()
             rows = lambda: evaluate(page, "names.map(n => n.name).join()").split(",")  # noqa: E731
             self.assertEqual((len(rows()), rows()[0]), (10, "n30.example.com"))
-            b.add_blocked_names({"n1.example.com": (1, 5000.0)})
+            b.add_blocked_names({"n1.example.com": (1, 5000.0, "ads")})
             self.assertEqual(rows()[0], "n1.example.com")
             evaluate(self.button("Häufigste"), "clicked()")
             self.assertEqual(rows()[0], "n30.example.com")
@@ -578,6 +578,32 @@ class QmlTest(InterfaceCase):
             self.draw()
             self.assertEqual((log.summary()["total"]["sum"], log.names()), (0, []))
             self.assertIsNone(self.button("Liste löschen"))
+
+    def test_a_page_that_goes_on_shows_it(self):
+        log, b = NetshieldLog(), self.backend
+        with mock.patch.object(b, "_netshield_log", log):
+            b.netshieldLogChanged.emit()
+            b.blockedNamesChanged.emit()
+            self.open_settings("netshield")
+            page = self.win.findChild(QObject, "shieldPage")
+            fade = page.findChild(QObject, "pageFade")
+            bar = lambda: evaluate(page, "ScrollBar.vertical.visible && ScrollBar.vertical.policy === ScrollBar.AlwaysOn")  # noqa: E731
+            self.assertEqual((page.property("scrolls"), bar(), fade.property("visible")), (False, False, False))
+            b.update_netshield(source="a", available=False, ads=5, trackers=2, malware=0)
+            b.setNetshieldNames(True)
+            self.addCleanup(b.setNetshieldNames, False)
+            b.add_blocked_names({f"n{i}.example.com": (1, 1000.0 + i, "malware") for i in range(6)})
+            self.draw()
+            self.assertEqual((page.property("scrolls"), bar(), fade.property("visible")), (True, True, True))
+            page.setProperty("contentY", page.property("contentHeight") - page.property("height"))
+            self.draw()
+            self.assertFalse(fade.property("visible"))
+            at = page.property("contentY")
+            b.add_blocked_names({"new.example.com": (1, 2000.0, "")})
+            self.draw()
+            self.assertEqual(page.property("contentY"), at, "a new address must not move the page")
+        b.netshieldLogChanged.emit()
+        b.blockedNamesChanged.emit()
 
     def test_history_page(self):
         self.open_settings("diagnostics")

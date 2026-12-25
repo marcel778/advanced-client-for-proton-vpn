@@ -471,7 +471,7 @@ class Backend(QObject):
         self.post(apply)
 
     def add_blocked_names(self, names: dict):
-        """names: {name: (how often, when last)}"""
+        """names: {name: (how often, when last, kind)}"""
         def apply():
             if self._config.get("netshieldNames"):      # else it was switched off meanwhile
                 self._netshield_log.add_names(names)

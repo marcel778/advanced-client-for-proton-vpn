@@ -44,8 +44,9 @@ def _features(server) -> list:
     return [name for name in ("p2p", "tor", "secureCore", "streaming") if server[name]]
 
 
-DEMO_BLOCKED = [f"{sub}.{name}.example" for name in ("adnetwork", "tracking", "metrics") for sub in
-                ("ads", "cdn", "pixel", "sync", "banner", "events")]
+DEMO_BLOCKED = {f"{sub}.{name}.example": kind for name, kind in
+                (("adnetwork", "ads"), ("tracking", "trackers"), ("metrics", "trackers")) for sub in
+                ("ads", "cdn", "pixel", "sync", "banner", "events")}
 
 
 class DemoService:
@@ -405,7 +406,7 @@ class DemoService:
             saved = (self._blocked["ads"] * 200 + self._blocked["trackers"] * 50 + self._blocked["malware"] * 750) * 1024
             b.update_netshield(source=b.status.get("server"), available=True, error="", savedBytes=saved, **self._blocked)
             if self._names_on and level >= 2:
-                b.add_blocked_names({name: (1, time.time()) for name in random.sample(DEMO_BLOCKED, 2)})
+                b.add_blocked_names({name: (1, time.time(), DEMO_BLOCKED[name]) for name in random.sample(list(DEMO_BLOCKED), 2)})
 
     def refresh_stats_now(self):
         pass

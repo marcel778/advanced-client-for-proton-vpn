@@ -9,27 +9,26 @@ name lookups of this computer, which systemd-resolved reports to whom the admini
 Protocol: Varlink on a Unix socket, JSON messages that end with a zero byte (varlink.org). For each
 lookup resolved sends {"state", "rcode", "question": [{"type", "name"}], "answer": [...]}.
 
-NetShield's DNS server answers "no such name" (NXDOMAIN) for what it blocks. For a name that really
-does not exist, the answer carries the record of the zone that says so (SOA, RFC 2308); NetShield's
-comes without one, and resolved leaves "answer" out.
+NetShield's DNS server answers "no such name" for what it blocks, with a note: a TXT record for
+"explanation.invalid" that says "Proton DNSBL/2b". The code is the kind, the same as in netshield_stats.
+resolved passes the note on in "answer".
 """
 import asyncio
 import json
 import logging
+import re
 import time
 
 from .netshield_log import SAME_LOOKUP
 
 SOCKET = "/run/systemd/resolve/io.systemd.Resolve.Monitor"
 METHOD = "io.systemd.Resolve.Monitor.SubscribeQueryResults"
-NXDOMAIN = 3
-ADDRESS_TYPES = (1, 28, 65)      # A, AAAA, HTTPS: what programs ask for before they connect
+TXT = 16
+NOTE = re.compile(r"\bDNSBL/(\w+)")
+KIND_OF = {"1b": "malware", "2a": "ads", "2b": "trackers"}
 MAX_MESSAGE = 1 << 20
 MAX_WAITING = 500                # names between two deliveries
 DELIVER_SECONDS = 2
-# names of the home network never get as far as NetShield
-LOCAL = (".local", ".lan", ".home", ".internal", ".intranet", ".localdomain", ".localhost", ".arpa", ".test",
-         ".invalid", ".onion", ".fritz.box")
 REFUSED = ("io.systemd.InteractiveAuthenticationRequired", "org.varlink.service.PermissionDenied",
            "io.systemd.PermissionDenied")
 UNKNOWN = ("org.varlink.service.MethodNotFound", "org.varlink.service.InterfaceNotFound",
@@ -46,22 +45,24 @@ class Unsupported(Exception):
     """This system has no such reports, or not for ordinary users."""
 
 
-def blocked_name(message: dict) -> str:
-    """The name that NetShield has blocked in this lookup, "" if it has not."""
-    if message.get("rcode") != NXDOMAIN or message.get("answer"):
-        return ""
-    for key in message.get("question") or ():
-        name = str(key.get("name") or "").rstrip(".").lower()
-        if key.get("type") in ADDRESS_TYPES and "." in name and not name.endswith(LOCAL):
-            return name
-    return ""
+def blocked_name(message: dict) -> tuple:
+    """(name, kind) if NetShield has blocked this lookup, else ("", ""). A kind this app does not know is ""."""
+    if message.get("state") != "rcode-failure":      # anyone can write such a note into a TXT record of their own
+        return "", ""
+    for record in message.get("answer") or ():
+        rr = record.get("rr") or {}
+        note = NOTE.search(str(rr.get("items"))) if (rr.get("key") or {}).get("type") == TXT else None
+        if note:
+            for key in message.get("question") or ():
+                return str(key.get("name") or "").rstrip(".").lower(), KIND_OF.get(note[1], "")
+    return "", ""
 
 
 class BlockedNames:
     """Runs in the service's event loop."""
 
     def __init__(self, on_names, on_state, is_filtering, path: str = SOCKET):
-        """on_names({name: (how often, when last)}); on_state("off" | "asking" | "running" | "refused" |
+        """on_names({name: (how often, when last, kind)}); on_state("off" | "asking" | "running" | "refused" |
         "lost" | "unsupported"); is_filtering(): NetShield answers the lookups at the moment."""
         self._on_names, self._on_state, self._is_filtering, self._path = on_names, on_state, is_filtering, path
         self._task = None
@@ -114,7 +115,7 @@ class BlockedNames:
                 self._on_state("asking")
             while True:
                 raw = await reader.readuntil(b"\0")
-                if self._state == "running" and b"rcode-failure" not in raw:
+                if self._state == "running" and b"DNSBL" not in raw:
                     continue          # most lookups: not worth reading
                 message = json.loads(raw[:-1])
                 error = message.get("error")
@@ -123,19 +124,19 @@ class BlockedNames:
                 if self._state != "running":
                     self._state = "running"
                     self._on_state("running")
-                name = blocked_name(message.get("parameters") or {})
+                name, kind = blocked_name(message.get("parameters") or {})
                 if name and self._is_filtering():
-                    self._note(name)
+                    self._note(name, kind)
         finally:
             writer.close()
 
-    def _note(self, name: str):
+    def _note(self, name: str, kind: str):
         now = time.time()
-        count, last = self._waiting.get(name, (0, 0.0))
+        count, last, _ = self._waiting.get(name, (0, 0.0, ""))
         if count == 0 and len(self._waiting) >= MAX_WAITING:
             return
         if not 0 <= now - last < SAME_LOOKUP:
-            self._waiting[name] = (count + 1, now)
+            self._waiting[name] = (count + 1, now, kind)
         if self._delivery is None:
             self._delivery = asyncio.get_running_loop().call_later(DELIVER_SECONDS, self._deliver)
 
