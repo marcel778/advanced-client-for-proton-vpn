@@ -20,6 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import guard, leaktest, lost, memory, nm, protocols, wallet
+from .blocked_names import BlockedNames
 from .countries import PROTECTION, country_name, entry_fields, iso_code, protection, sort_key
 from .filters import fits, matches
 from .i18n import N_, tr
@@ -95,6 +96,11 @@ class ProtonService:
         self._reconnector = None
         self._stats_task = None
         self._stats_failure = ""      # why the NetShield counter has no numbers, "" if it has or was not asked
+        self._blocked_names = BlockedNames(
+            on_names=lambda names: self._backend.add_blocked_names(names),
+            on_state=lambda state: self._backend.update_blocked_names(state),
+            is_filtering=self._is_filtering)
+        self._names_tried = False     # the password is asked for once, then only when the user wants it
         self._watch = ConnectionWatch(
             tell=lambda state: self.status_update(state, force=True),
             is_unanswered=self._is_unanswered,
@@ -1539,7 +1545,23 @@ class ProtonService:
         while True:
             asked = self._backend.netshield.get("available") or self._stats_failure
             await asyncio.sleep(STATS_INTERVAL if asked else 5)
+            if self._backend.config_value("netshieldNames") and not self._names_tried and self._is_filtering():
+                await self._watch_names(True)
             await self.refresh_netshield_stats()
+
+    def _is_filtering(self) -> bool:
+        """The lookups of this computer go to NetShield."""
+        b = self._backend
+        return (b.status.get("state") == "connected" and bool(b.settings.get("netShield"))
+                and not (b.settings.get("customDns") or {}).get("enabled"))
+
+    async def _watch_names(self, on: bool):
+        self._names_tried = True
+        await (self._blocked_names.start() if on else self._blocked_names.stop())
+
+    def watch_blocked_names(self, on: bool):
+        """The user has switched the list of blocked addresses on or off, or wants to be asked again."""
+        self._runner.submit(self._watch_names, on)
 
     async def refresh_netshield_stats(self):
         b = self._backend
@@ -1553,7 +1575,7 @@ class ProtonService:
         try:
             creds = self._connector.credentials.pubkey_credentials
             stats = await fetch_stats(connection.server_domain, creds.certificate_pem, creds.get_ed25519_sk_pem())
-            b.update_netshield(available=True, error="", **stats)
+            b.update_netshield(source=connection.server_domain, available=True, error="", **stats)
             self._stats_failure = ""
         except Exception as exc:  # pylint: disable=broad-except
             if repr(exc) != self._stats_failure:     # one line per reason, not one per attempt
@@ -1565,6 +1587,7 @@ class ProtonService:
 
     async def _stop_stats(self):
         await self._watch.stop()
+        await self._blocked_names.stop()
         self._stats_task.cancel()
         try:
             await self._stats_task

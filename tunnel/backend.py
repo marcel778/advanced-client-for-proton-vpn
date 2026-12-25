@@ -29,6 +29,7 @@ from .config import DEFAULTS, SCRIPT_EVENTS, RULE_ACTIONS, SHORTCUT_MODIFIERS, A
 from .history import History, booted_at
 from .i18n import tr, N_
 from .latency import LatencyStore, measure
+from .netshield_log import NetshieldLog
 from .proton_service import SESSION_ENDED
 from .routes import DIVERTED_ADVICE
 from .shortcut import GlobalShortcut, key_text
@@ -111,6 +112,8 @@ class Backend(QObject):
     wifiChanged = Signal()
     leakTestChanged = Signal()
     netshieldChanged = Signal()
+    netshieldLogChanged = Signal()
+    blockedNamesChanged = Signal()
     splitTunnelingChanged = Signal()
     coverageChanged = Signal()     # emitted with every change of the status, too
     systemChanged = Signal()
@@ -123,12 +126,15 @@ class Backend(QObject):
     _invoke = Signal(object)
 
     def __init__(self, service, config: AppConfig = None, history: History = None,
-                 latency: LatencyStore = None, parent=None):
+                 latency: LatencyStore = None, netshield_log: NetshieldLog = None, parent=None):
         super().__init__(parent)
         self._service = service
         self._config = config or AppConfig()
         self._history = history or History()
-        self._kept_files = [p for p in (self._config.rescue(), *self._history.damaged) if p is not None]
+        self._netshield_log = netshield_log or NetshieldLog(self._history.folder)
+        self._names_state = "off"     # see BlockedNames
+        self._kept_files = [p for p in (self._config.rescue(), *self._history.damaged, *self._netshield_log.damaged)
+                            if p is not None]
         self._latency = latency if latency is not None else LatencyStore()
         self._latency_state = {"running": False, "progress": 0.0, "error": ""}
         # measurements go stale after a day; checked each minute (a one-shot
@@ -269,6 +275,7 @@ class Backend(QObject):
                 self.statsChanged.emit()
             elif after != "connected" and before == "connected":
                 self._history.end()
+                self._netshield_log.save()
                 self._history_server = ""
                 self._stats_timer.stop()
                 self.statsChanged.emit()
@@ -454,10 +461,28 @@ class Backend(QObject):
             self.leakTestChanged.emit()
         self.post(apply)
 
-    def update_netshield(self, **values):
+    def update_netshield(self, source="", **values):
+        """source: the VPN server the numbers are from."""
         def apply():
             self._netshield = {**self._netshield, **values}
             self.netshieldChanged.emit()
+            if source and self._netshield_log.count(source, values):
+                self.netshieldLogChanged.emit()
+        self.post(apply)
+
+    def add_blocked_names(self, names: dict):
+        """names: {name: (how often, when last)}"""
+        def apply():
+            if self._config.get("netshieldNames"):      # else it was switched off meanwhile
+                self._netshield_log.add_names(names)
+                self.blockedNamesChanged.emit()
+        self.post(apply)
+
+    def update_blocked_names(self, state: str):
+        def apply():
+            if state != self._names_state:
+                self._names_state = state
+                self.blockedNamesChanged.emit()
         self.post(apply)
 
     @property
@@ -504,7 +529,7 @@ class Backend(QObject):
     def _get_app_config(self):
         return {k: self._config.get(k) for k in
                 ("language", "recents", "connectOnStart", "closeToTray", "reduceMotion", "autoReconnect",
-                 "wifiMode", "wifiScope", "trustedNetworks", "netshieldStats",
+                 "wifiMode", "wifiScope", "trustedNetworks", "netshieldStats", "netshieldNames",
                  "fastestBy", "rotateMinutes", "scripts", "serverLists", "networkRules")}
 
     def _get_languages(self):
@@ -550,7 +575,7 @@ class Backend(QObject):
         self._account = {**self._account, "loginError": ""}
         self._shortcut_error = ""
         for changed in (self.accountChanged, self.speedTestChanged, self.latencyChanged, self.netshieldChanged,
-                        self.systemChanged):
+                        self.netshieldLogChanged, self.systemChanged):
             changed.emit()
         self.languageChanged.emit()      # the app retranslates QML and the tray
         self.countriesChanged.emit()
@@ -599,6 +624,12 @@ class Backend(QObject):
 
     def _get_netshield(self):
         return self._netshield
+
+    def _get_netshield_log(self):
+        return self._netshield_log.summary()
+
+    def _get_blocked_names(self):
+        return {"state": self._names_state, "count": self._netshield_log.names_count}
 
     def _get_split(self):
         return self._split
@@ -662,6 +693,8 @@ class Backend(QObject):
     wifi = Property("QVariantMap", _get_wifi, notify=wifiChanged)
     leakTest = Property("QVariantMap", _get_leak, notify=leakTestChanged)
     netshield = Property("QVariantMap", _get_netshield, notify=netshieldChanged)
+    netshieldLog = Property("QVariantMap", _get_netshield_log, notify=netshieldLogChanged)
+    blockedNames = Property("QVariantMap", _get_blocked_names, notify=blockedNamesChanged)
     splitTunneling = Property("QVariantMap", _get_split, notify=splitTunnelingChanged)
     coverage = Property(str, _get_coverage, notify=coverageChanged)
     system = Property("QVariantMap", _get_system, notify=systemChanged)
@@ -1081,6 +1114,35 @@ class Backend(QObject):
         self._config.set("netshieldStats", bool(on))
         self.appConfigChanged.emit()
         self._service.refresh_stats_now()
+
+    @Slot(bool)
+    def setNetshieldNames(self, on):
+        """Also when it is on already: the user wants to be asked for the password again."""
+        self._config.set("netshieldNames", bool(on))
+        self.appConfigChanged.emit()
+        self._service.watch_blocked_names(bool(on))
+
+    @Slot(bool, int, result="QVariantList")
+    def listBlockedNames(self, by_count, limit):
+        """Only the rows that are shown: the whole list would keep the processor busy at every change."""
+        return self._netshield_log.names(by_count, limit)
+
+    @Slot()
+    def clearNetshieldNumbers(self):
+        self._clear_netshield(self._netshield_log.clear_numbers)
+        self.netshieldLogChanged.emit()
+
+    @Slot()
+    def clearBlockedNames(self):
+        self._clear_netshield(self._netshield_log.clear_names)
+        self.blockedNamesChanged.emit()
+
+    def _clear_netshield(self, clear):
+        try:
+            clear()
+        except OSError as exc:
+            log.warning("Could not delete the NetShield figures: %s", exc)
+            self.error(tr("Das Löschen hat nicht geklappt. Ist die Festplatte voll oder schreibgeschützt?"))
 
     # ---------- history ----------
     @Slot()
@@ -1802,6 +1864,7 @@ class Backend(QObject):
         if self._dbus is not None:
             self._dbus.stop()
         self._wifi.stop()
+        self._netshield_log.save()
         try:
             self._history.close()
         finally:

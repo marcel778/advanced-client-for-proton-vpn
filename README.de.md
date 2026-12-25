@@ -164,6 +164,12 @@ dieselben Einstellungen und dieselbe Verbindung.
   schon offen waren.
 - **NetShield**, **Kill Switch**, **VPN Accelerator**, **Port Forwarding** und **Moderate NAT**,
   gemeinsam mit der offiziellen App.
+- **Was NetShield blockiert hat**: Werbung, Tracker und Malware für diese Verbindung, heute,
+  7 Tage und insgesamt, mit einem Balken je Tag. Auf Wunsch auch die blockierten Adressen, mit
+  Häufigkeit und Uhrzeit. Dafür liest die App die Namensanfragen deines Rechners mit, deshalb
+  fragt Linux nach jedem Start der App nach dem Administratorpasswort. Es braucht ein neueres
+  `systemd-resolved`; was ein Browser über eigenes verschlüsseltes DNS nachschlägt, fehlt.
+  Beides ist ab Werk aus.
 
 ### Passt in den Desktop
 
@@ -353,9 +359,11 @@ an Proton schicken; diese App lässt den Teil ausgeschaltet. Sie spricht mit:
 Protons Bibliothek meldet sich bei Protons API als Protons Linux-Client. Dieses Projekt hat
 keine Vereinbarung mit Proton, und Proton kann seine API jederzeit ändern.
 
-Einstellungen, Verlauf und Messungen bleiben auf deinem Rechner, in
+Einstellungen, Verlauf, Messungen und NetShield-Zahlen bleiben auf deinem Rechner, in
 `~/.config/advanced-client-for-proton-vpn/` und `~/.local/share/advanced-client-for-proton-vpn/`.
-Lesen kann diese Dateien nur dein Benutzerkonto.
+Lesen kann diese Dateien nur dein Benutzerkonto. Schaltest du die Liste blockierter Adressen ein,
+sieht die App jeden Namen, den deine Programme über das System nachschlagen, behält aber nur die
+letzten 500 blockierten, bis du die Liste löschst.
 
 Dein Proton-Passwort gibst du in dieser App ein. Sie übergibt es zum Anmelden an Protons
 Bibliothek und speichert und protokolliert es nicht. Die Bibliothek bewahrt deine Sitzung im

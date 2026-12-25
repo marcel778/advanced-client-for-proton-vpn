@@ -352,7 +352,7 @@ def build_report(backend) -> str:
                                        apps=tr("{n} Apps", n=len(split.get('apps') or []))))
 
     out += ["", "== " + tr("App-Einstellungen") + " =="]
-    for key in ("autoReconnect", "connectOnStart", "closeToTray", "wifiMode", "wifiScope", "netshieldStats",
+    for key in ("autoReconnect", "connectOnStart", "closeToTray", "wifiMode", "wifiScope", "netshieldStats", "netshieldNames",
                 "fastestBy", "rotateMinutes"):
         out.append(f"{key}: {app.get(key, backend.config_value(key))}")
     out.append(f"trustedNetworks: {len(app.get('trustedNetworks') or [])}")

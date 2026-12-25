@@ -470,6 +470,7 @@ closeToTray: True
 wifiMode: notify
 wifiScope: open
 netshieldStats: False
+netshieldNames: False
 fastestBy: proton
 rotateMinutes: 30
 trustedNetworks: 1

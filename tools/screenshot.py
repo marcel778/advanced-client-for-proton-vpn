@@ -23,6 +23,7 @@ from tunnel.config import AppConfig  # noqa: E402
 from tunnel.demo_service import DemoService  # noqa: E402
 from tunnel.history import demo_history  # noqa: E402
 from tunnel.latency import LatencyStore  # noqa: E402
+from tunnel.netshield_log import demo_log  # noqa: E402
 
 
 def main(out_dir: str):
@@ -38,7 +39,8 @@ def main(out_dir: str):
 
     service = DemoService()
     # in-memory settings: the steps below must not change the real config.json
-    backend = Backend(service, config=AppConfig(path=None), history=demo_history(), latency=LatencyStore(path=None))
+    backend = Backend(service, config=AppConfig(path=None), history=demo_history(), latency=LatencyStore(path=None),
+                      netshield_log=demo_log())
     # SHOT_LANG=en|de|fr|es picks the language (default German; the pictures in the README use en)
     from tunnel import i18n
     backend._config.set("language", os.environ.get("SHOT_LANG", "de"))
@@ -122,6 +124,10 @@ def main(out_dir: str):
         (2600, lambda: shot("f4-profile-connected")),
         (100, lambda: page("netshield")),
         (2500, lambda: shot("f5-netshield")),
+        (100, lambda: backend.setNetshieldNames(True)),
+        (100, lambda: settings().findChild(QObject, "shieldPage").setProperty("period", "week")),
+        (5500, lambda: settings().findChild(QObject, "shieldPage").setProperty("contentY", 330)),
+        (400, lambda: shot("f5b-netshield-names")),
         (100, lambda: page("split")),
         (100, lambda: backend.setSplitTunneling({"enabled": True, "apps": [a["path"] for a in backend.installedApps()[:2]]})),
         (1500, lambda: shot("f6-split")),

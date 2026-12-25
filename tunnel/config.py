@@ -49,6 +49,8 @@ DEFAULTS = {
     "trustedOpen": [],
     # NetShield counter: asks the VPN server's local agent (experimental, off by default)
     "netshieldStats": False,
+    # list of the addresses NetShield blocks: the desktop asks for the administrator's password (see blocked_names.py)
+    "netshieldNames": False,
     # global shortcut (Qt key combination, default Meta+Alt+V)
     "shortcutEnabled": False,
     "shortcut": 0x10000000 | 0x08000000 | 0x56,

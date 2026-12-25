@@ -470,7 +470,10 @@ class FakeBackend:
     def update_settings(self, values):
         self.settings.update(values)
 
-    def update_netshield(self, **values):
+    def update_blocked_names(self, state):
+        pass
+
+    def update_netshield(self, source="", **values):
         self.netshield.update(values)
 
     def fail_start(self, exc, **_):

@@ -328,7 +328,7 @@ def main(argv=None):
     QIcon.setFallbackThemeName("breeze")
     app.setWindowIcon(QIcon.fromTheme("network-vpn"))
 
-    history = config = latency = None
+    history = config = latency = netshield_log = None
     if args.demo:
         from .demo_service import DemoService
         from .history import demo_history
@@ -337,11 +337,13 @@ def main(argv=None):
         config = AppConfig(path=None)    # ... nor your real settings and recents
         from .latency import LatencyStore
         latency = LatencyStore(path=None)
+        from .netshield_log import demo_log
+        netshield_log = demo_log()
     else:
         from .proton_service import ProtonService
         service = ProtonService()
 
-    backend = Backend(service, config=config, history=history, latency=latency)
+    backend = Backend(service, config=config, history=history, latency=latency, netshield_log=netshield_log)
     backend.apply_language()
     translator = i18n.qt_translator()
     app.installTranslator(translator)

@@ -157,6 +157,11 @@ same account, settings and connection.
   while the VPN is disconnected. Restart apps that were already open when the VPN connected.
 - **NetShield**, **Kill Switch**, **VPN Accelerator**, **Port Forwarding** and **Moderate NAT**,
   shared with the official app.
+- **What NetShield has blocked**: ads, trackers and malware for this connection, today, 7 days and
+  in total, with a bar per day. If you like, also the blocked addresses, with how often and when.
+  For these the app listens to the name lookups of your computer, so Linux asks for the
+  administrator password after each start of the app. It needs a recent `systemd-resolved`; names
+  that a browser looks up through its own encrypted DNS do not appear. Both are off by default.
 
 ### Fits into the desktop
 
@@ -340,9 +345,11 @@ to Proton; this app keeps that part turned off. It talks to:
 Proton's library identifies itself to Proton's API as Proton's Linux client. This project
 has no agreement with Proton, and Proton may change its API at any time.
 
-Settings, history and speed tests stay on your computer in
+Settings, history, speed tests and the NetShield figures stay on your computer in
 `~/.config/advanced-client-for-proton-vpn/` and `~/.local/share/advanced-client-for-proton-vpn/`.
-Only your user account can read these files.
+Only your user account can read these files. If you turn on the list of blocked addresses, the
+app sees every name your programs look up through the system, but keeps only the last 500 blocked
+ones, until you clear the list.
 
 You enter your Proton password in this app. It hands the password to Proton's library to sign
 you in, and neither stores nor logs it. The library keeps your session in the system keyring.

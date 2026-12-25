@@ -17,6 +17,7 @@ from PySide6.QtGui import QWindow
 from PySide6.QtTest import QTest
 from tunnel import history, leaktest
 from tunnel.app import QML_DIR
+from tunnel.netshield_log import NetshieldLog
 
 EVIL = '<b>Evil</b><br><img src="http://127.0.0.1:9/x">'    # a Wi-Fi name with markup
 
@@ -540,12 +541,50 @@ class QmlTest(InterfaceCase):
             self.backend.update_account(phase=phase)
             self.draw()
 
+    def test_netshield_page(self):
+        log, b = NetshieldLog(), self.backend
+        with mock.patch.object(b, "_netshield_log", log):
+            b.setNetshieldNames(True)
+            self.addCleanup(b.setNetshieldNames, False)
+            self.open_settings("netshield")
+            self.assertTrue(wait_for(lambda: b.blockedNames["state"] == "running"))
+            page = self.win.findChild(QObject, "shieldPage")
+            for name in ("Zahlen löschen", "Liste löschen", "Mitlesen starten"):
+                self.assertIsNone(self.button(name))
+            b.update_netshield(source="a", available=False, ads=5, trackers=2, malware=0)
+            b.add_blocked_names({f"n{i}.example.com": (i, 1000.0 + i) for i in range(1, 31)})
+            self.draw()
+            rows = lambda: evaluate(page, "names.map(n => n.name).join()").split(",")  # noqa: E731
+            self.assertEqual((len(rows()), rows()[0]), (10, "n30.example.com"))
+            b.add_blocked_names({"n1.example.com": (1, 5000.0)})
+            self.assertEqual(rows()[0], "n1.example.com")
+            evaluate(self.button("Häufigste"), "clicked()")
+            self.assertEqual(rows()[0], "n30.example.com")
+            evaluate(self.button("Mehr zeigen"), "clicked()")
+            self.assertEqual(len(rows()), 30)
+            self.draw()
+            self.assertIsNone(self.button("Mehr zeigen"))
+            for period, ads in (("Heute", 5), ("7 Tage", 5), ("Insgesamt", 5)):
+                evaluate(self.button(period), "clicked()")
+                self.assertEqual(evaluate(page, "figures.ads"), ads)
+            for state in ("refused", "lost", "off"):
+                b.update_blocked_names(state)
+                self.draw()
+                self.assertIsNotNone(self.button("Mitlesen starten"), state)
+            evaluate(self.button("Mitlesen starten"), "clicked()")
+            self.assertTrue(wait_for(lambda: b.blockedNames["state"] == "running"))
+            evaluate(self.button("Zahlen löschen"), "clicked()")
+            evaluate(self.button("Liste löschen"), "clicked()")
+            self.draw()
+            self.assertEqual((log.summary()["total"]["sum"], log.names()), (0, []))
+            self.assertIsNone(self.button("Liste löschen"))
+
     def test_history_page(self):
         self.open_settings("diagnostics")
         with mock.patch.object(self.backend._history, "summary", wraps=self.backend._history.summary) as summary:
             self.open_settings("history")
             summary.assert_called()        # its figures depend on today's date
-        page = next(o for o in items(self.win) if has(o, "maxSeconds"))
+        page = self.win.findChild(QObject, "historyPage")
 
         def shows(days):
             day = (date.today() + timedelta(days=days)).isoformat()

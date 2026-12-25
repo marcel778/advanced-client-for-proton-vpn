@@ -37,6 +37,10 @@ def booted_at() -> float:
     return time.time() - _uptime()
 
 
+def weekday(day: date) -> str:
+    return [tr("Mo"), tr("Di"), tr("Mi"), tr("Do"), tr("Fr"), tr("Sa"), tr("So")][day.weekday()]
+
+
 def _clean_entry(e):
     """A stored entry with every field summary() relies on, or None if unusable."""
     if not isinstance(e, dict):
@@ -66,6 +70,11 @@ class History:
                       and stored[-1].get("running") is True else None)
         self._speedtests = [t for t in self._load(self._speed_path)
                             if isinstance(t, dict) and 0 <= number(t.get("time"), -1) < MAX_TIME][-MAX_SPEEDTESTS:]
+
+    @property
+    def folder(self):
+        """Where the app keeps such data; None if in memory only."""
+        return self._path.parent if self._path else None
 
     def _load(self, path: Path) -> list:
         if path is None:
@@ -207,8 +216,7 @@ class History:
                     buckets[day]["bytes"] += int((e["rx"] + e["tx"]) * part / total)
                 t = next_midnight
 
-        weekdays = [tr("Mo"), tr("Di"), tr("Mi"), tr("Do"), tr("Fr"), tr("Sa"), tr("So")]
-        day_list = [{"label": weekdays[d.weekday()], "date": d.isoformat(),
+        day_list = [{"label": weekday(d), "date": d.isoformat(),
                      "seconds": round(v["seconds"]), "bytes": v["bytes"], "today": d == today}
                     for d, v in sorted(buckets.items())]
         week = day_list[-7:]

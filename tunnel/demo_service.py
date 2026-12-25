@@ -44,6 +44,10 @@ def _features(server) -> list:
     return [name for name in ("p2p", "tor", "secureCore", "streaming") if server[name]]
 
 
+DEMO_BLOCKED = [f"{sub}.{name}.example" for name in ("adnetwork", "tracking", "metrics") for sub in
+                ("ads", "cdn", "pixel", "sync", "banner", "events")]
+
+
 class DemoService:
     def __init__(self):
         self._runner = AsyncRunner()
@@ -70,6 +74,7 @@ class DemoService:
         self._settings["protocols"] = protocols.entries([(i, "") for i in ids])
         self._stats_task = None
         self._blocked = {"ads": 0, "trackers": 0, "malware": 0}
+        self._names_on = False
         self._rx = 0
         self._tx = 0
         self._t0 = time.monotonic()
@@ -398,10 +403,17 @@ class DemoService:
             if random.random() < 0.03:
                 self._blocked["malware"] += 1
             saved = (self._blocked["ads"] * 200 + self._blocked["trackers"] * 50 + self._blocked["malware"] * 750) * 1024
-            b.update_netshield(available=True, error="", savedBytes=saved, **self._blocked)
+            b.update_netshield(source=b.status.get("server"), available=True, error="", savedBytes=saved, **self._blocked)
+            if self._names_on and level >= 2:
+                b.add_blocked_names({name: (1, time.time()) for name in random.sample(DEMO_BLOCKED, 2)})
 
     def refresh_stats_now(self):
         pass
+
+    def watch_blocked_names(self, on: bool):
+        """The demo asks for no password and listens to nothing."""
+        self._names_on = on
+        self._backend.update_blocked_names("running" if on else "off")
 
     def _start(self, server):
         self._fail_next = False     # only a reconnection after simulate_drop may fail

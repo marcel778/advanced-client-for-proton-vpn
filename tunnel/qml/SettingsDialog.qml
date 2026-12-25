@@ -263,6 +263,43 @@ Popup {
 
             // ---------- NetShield ----------
             SettingsPage {
+                id: shieldPage
+                objectName: "shieldPage"
+                property string period: "session"
+                property bool byCount
+                property int shownNames: 10
+                readonly property var log: backend.netshieldLog
+                readonly property bool counting: dlg.app.netshieldStats === true
+                readonly property bool recorded: ((log.total || {}).sum || 0) > 0
+                readonly property var figures: period !== "session" ? log[period]
+                    : counting && backend.netshield.available === true ? backend.netshield : null
+                readonly property int namesCount: backend.blockedNames.count
+                property var names: []
+                function listNames() { names = namesCount > 0 ? backend.listBlockedNames(byCount, shownNames) : [] }
+                onVisibleChanged: listNames()
+                onByCountChanged: listNames()
+                onShownNamesChanged: listNames()
+                Connections {
+                    target: backend
+                    enabled: shieldPage.visible
+                    function onBlockedNamesChanged() { shieldPage.listNames() }
+                }
+                readonly property string namesNote: ({
+                    asking: qsTr("Linux fragt gerade nach dem Administratorpasswort …"),
+                    refused: qsTr("Ohne Administratorpasswort kann die App nicht mitlesen."),
+                    lost: qsTr("Das Mitlesen wurde unterbrochen."),
+                    unsupported: qsTr("Auf diesem System geht das nicht: Dafür muss systemd-resolved die Namen auflösen, in einer neueren Version."),
+                    off: qsTr("Das Mitlesen beginnt mit der nächsten Verbindung."),
+                    running: backend.status.state !== "connected" || (dlg.s.netShield || 0) === 0
+                             ? qsTr("Blockiert wird nur mit VPN und eingeschaltetem NetShield.")
+                             : namesCount === 0 ? qsTr("Läuft. Noch nichts blockiert.") : ""
+                })[backend.blockedNames.state] || ""
+                // "today" is another day after midnight, also in a window that was left open
+                Timer {
+                    interval: 60000; repeat: true; triggeredOnStart: true
+                    running: shieldPage.visible && backend.windowShown
+                    onTriggered: backend.netshieldLogChanged()
+                }
                 SettingRow {
                     title: "NetShield"
                     hint: qsTr("Blockiert schädliche Seiten, auf Wunsch auch Werbung und Tracker. Wirkt nur bei aktiver Verbindung.")
@@ -284,23 +321,130 @@ Popup {
                     hint: qsTr("Fragt den verbundenen VPN-Server alle 30 Sekunden nach seinen NetShield-Zahlen. Experimentell: Protons Linux-App zeigt diese Zahlen nicht an.")
                     ToggleSwitch { checked: dlg.app.netshieldStats === true; onToggled: backend.setNetshieldStats(checked) }
                 }
+                Row {
+                    visible: shieldPage.counting || shieldPage.recorded
+                    spacing: 4
+                    Repeater {
+                        model: [["session", qsTr("Diese Verbindung")], ["today", qsTr("Heute")],
+                                ["week", qsTr("7 Tage")], ["total", qsTr("Insgesamt")]]
+                        delegate: Choice {
+                            required property var modelData
+                            label: modelData[1]
+                            selected: shieldPage.period === modelData[0]
+                            onPicked: shieldPage.period = modelData[0]
+                        }
+                    }
+                }
                 RowLayout {
-                    visible: dlg.app.netshieldStats === true && backend.netshield.available === true
+                    visible: shieldPage.figures !== null
                     Layout.fillWidth: true
                     spacing: 10
-                    Tile { label: qsTr("Werbung"); value: Theme.formatCount(backend.netshield.ads) }
-                    Tile { label: qsTr("Tracker"); value: Theme.formatCount(backend.netshield.trackers) }
-                    Tile { label: qsTr("Malware"); value: Theme.formatCount(backend.netshield.malware); valueColor: (backend.netshield.malware || 0) > 0 ? Theme.redText : Theme.text }
+                    readonly property var figures: shieldPage.figures || ({})
+                    Tile { label: qsTr("Werbung"); value: Theme.formatCount(parent.figures.ads) }
+                    Tile { label: qsTr("Tracker"); value: Theme.formatCount(parent.figures.trackers) }
+                    Tile { label: qsTr("Malware"); value: Theme.formatCount(parent.figures.malware); valueColor: (parent.figures.malware || 0) > 0 ? Theme.redText : Theme.text }
                 }
                 Note {
-                    visible: dlg.app.netshieldStats === true && backend.netshield.available === true
-                    text: qsTr("Seit Verbindungsbeginn. Geschätzt %1 weniger Daten geladen (Protons Durchschnittswerte).").arg(Theme.formatBytes(backend.netshield.savedBytes || 0))
+                    visible: shieldPage.figures !== null
+                    text: (shieldPage.period === "session" ? qsTr("Seit Verbindungsbeginn.") + " "
+                           : shieldPage.period === "total" && shieldPage.log.since > 0
+                             ? qsTr("Seit %1.").arg(new Date(shieldPage.log.since).toLocaleDateString(Qt.locale(Qt.uiLanguage), qsTr("d. MMMM yyyy"))) + " " : "")
+                          + qsTr("Geschätzt %1 weniger Daten geladen (Protons Durchschnittswerte).").arg(Theme.formatBytes((shieldPage.figures || {}).savedBytes || 0))
                 }
                 Note {
-                    visible: dlg.app.netshieldStats === true && backend.netshield.available !== true
+                    visible: shieldPage.counting && shieldPage.period === "session" && shieldPage.figures === null
                     text: backend.status.state !== "connected" ? qsTr("Die Zahlen erscheinen, sobald du verbunden bist.")
                         : (dlg.s.netShield || 0) === 0 ? qsTr("NetShield ist aus, es gibt nichts zu zählen.")
                         : backend.netshield.error || qsTr("Zahlen werden abgerufen …")
+                }
+                RowLayout {
+                    visible: shieldPage.recorded
+                    Layout.fillWidth: true
+                    Heading { text: qsTr("Blockiert pro Tag"); Layout.fillWidth: true }
+                    AppButton {
+                        kind: "ghost"; iconName: "edit-clear-history"; text: qsTr("Zahlen löschen"); implicitHeight: 30
+                        ToolTip.visible: hovered; ToolTip.text: qsTr("Löscht die Zahlen aller Tage. Das Zählen geht weiter.")
+                        onClicked: backend.clearNetshieldNumbers()
+                    }
+                }
+                DayBars {
+                    objectName: "shieldBars"
+                    visible: shieldPage.recorded
+                    implicitHeight: 110
+                    days: shieldPage.log.days || []
+                    key: "sum"
+                    least: 10
+                    describe: day => qsTr("%1 Werbung, %2 Tracker, %3 Malware")
+                        .arg(Theme.formatCount(day.ads)).arg(Theme.formatCount(day.trackers)).arg(Theme.formatCount(day.malware))
+                }
+
+                Divider {}
+                SettingRow {
+                    title: qsTr("Blockierte Adressen auflisten")
+                    hint: qsTr("Liest auf diesem Rechner mit, welche Namen Programme nachschlagen, und merkt sich nur die blockierten. Dafür fragt Linux nach dem Administratorpasswort, auch nach jedem Start der App. Die Liste verrät, welche Seiten du besuchst. Sie bleibt auf diesem Rechner.")
+                    ToggleSwitch { checked: dlg.app.netshieldNames === true; onToggled: backend.setNetshieldNames(checked) }
+                }
+                RowLayout {
+                    visible: dlg.app.netshieldNames === true && shieldPage.namesNote !== ""
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Note { objectName: "namesNote"; text: shieldPage.namesNote }
+                    AppButton {
+                        visible: ["refused", "lost", "off"].includes(backend.blockedNames.state)
+                        text: qsTr("Mitlesen starten"); implicitHeight: 30
+                        onClicked: backend.setNetshieldNames(true)
+                    }
+                }
+                RowLayout {
+                    visible: shieldPage.namesCount > 0
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Choice { label: qsTr("Neueste"); selected: !shieldPage.byCount; onPicked: shieldPage.byCount = false }
+                    Choice { label: qsTr("Häufigste"); selected: shieldPage.byCount; onPicked: shieldPage.byCount = true }
+                    Item { Layout.fillWidth: true }
+                    AppButton {
+                        kind: "ghost"; iconName: "edit-clear-history"; text: qsTr("Liste löschen"); implicitHeight: 30
+                        onClicked: backend.clearBlockedNames()
+                    }
+                }
+                ColumnLayout {
+                    visible: shieldPage.namesCount > 0
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Repeater {
+                        // a number: the rows stay when only their contents change
+                        model: shieldPage.names.length
+                        delegate: Rectangle {
+                            id: nrow
+                            required property int index
+                            readonly property var entry: shieldPage.names[index] || ({ name: "", count: 0, time: 0 })
+                            Layout.fillWidth: true
+                            implicitHeight: 32
+                            radius: 7
+                            color: Theme.field
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 12
+                                spacing: 10
+                                Text { textFormat: Text.PlainText; text: nrow.entry.name; color: Theme.text; font.pixelSize: 13; elide: Text.ElideLeft; Layout.fillWidth: true }
+                                Text { text: qsTr("%1 ×").arg(Theme.formatCount(nrow.entry.count)); color: Theme.text; font.pixelSize: 12 }
+                                Text {
+                                    text: new Date(nrow.entry.time).toLocaleString(Qt.locale(Qt.uiLanguage), qsTr("ddd d. MMM, HH:mm"))
+                                    color: Theme.textMuted; font.pixelSize: 12; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 120
+                                }
+                            }
+                        }
+                    }
+                }
+                AppButton {
+                    visible: shieldPage.namesCount > shieldPage.shownNames
+                    kind: "ghost"; text: qsTr("Mehr zeigen"); implicitHeight: 30
+                    onClicked: shieldPage.shownNames += 50
+                }
+                Note {
+                    visible: shieldPage.namesCount > 0
+                    text: qsTr("Die App merkt sich die letzten %1 Adressen. Proton verrät nicht, ob eine zu Werbung, Trackern oder Malware gehört. Es fehlt, was ein Programm über eigenes verschlüsseltes DNS nachschlägt.").arg(500)
                 }
             }
 
@@ -598,6 +742,8 @@ Popup {
             // ---------- Verlauf ----------
             SettingsPage {
                 id: histPage
+                objectName: "historyPage"
+                readonly property var days: st.days || []
                 readonly property var st: backend.stats
                 // the figures depend on today's date, also in a window that was closed or left open for days
                 Timer {
@@ -605,8 +751,6 @@ Popup {
                     running: histPage.visible && backend.windowShown
                     onTriggered: backend.statsChanged()
                 }
-                readonly property var days: st.days || []
-                readonly property real maxSeconds: Math.max(3600, ...days.map(d => d.seconds))
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -620,43 +764,11 @@ Popup {
                 }
 
                 Heading { text: qsTr("Verbundene Zeit pro Tag") }
-                Item {
-                    Layout.fillWidth: true
-                    implicitHeight: 150
-                    Row {
-                        id: bars
-                        anchors.fill: parent
-                        anchors.bottomMargin: 20
-                        spacing: 6
-                        readonly property real barWidth: (width - spacing * (histPage.days.length - 1)) / Math.max(1, histPage.days.length)
-                        Repeater {
-                            model: histPage.days
-                            delegate: Item {
-                                id: bar
-                                required property var modelData
-                                width: bars.barWidth
-                                height: bars.height
-                                Rectangle {
-                                    anchors.bottom: parent.bottom
-                                    width: parent.width
-                                    height: Math.max(bar.modelData.seconds > 0 ? 3 : 1, (parent.height - 4) * bar.modelData.seconds / histPage.maxSeconds)
-                                    radius: 3
-                                    color: barArea.containsMouse ? Theme.accentHover : bar.modelData.today ? Theme.accent : bar.modelData.seconds > 0 ? "#4a4688" : Theme.line
-                                }
-                                Text {
-                                    anchors.top: parent.bottom
-                                    anchors.topMargin: 4
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    text: bar.modelData.label
-                                    color: bar.modelData.today ? Theme.text : Theme.textFaint
-                                    font.pixelSize: 10
-                                }
-                                MouseArea { id: barArea; anchors.fill: parent; hoverEnabled: true }
-                                ToolTip.visible: barArea.containsMouse
-                                ToolTip.text: new Date(bar.modelData.date + "T12:00").toLocaleDateString(Qt.locale(Qt.uiLanguage), qsTr("d. MMM")) + "  " + Theme.formatSpan(bar.modelData.seconds) + " · " + Theme.formatBytes(bar.modelData.bytes)
-                            }
-                        }
-                    }
+                DayBars {
+                    days: histPage.days
+                    key: "seconds"
+                    least: 3600
+                    describe: day => Theme.formatSpan(day.seconds) + " · " + Theme.formatBytes(day.bytes)
                 }
 
                 RowLayout {

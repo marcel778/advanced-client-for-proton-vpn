@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **What NetShield has blocked** is now kept: ads, trackers and malware for today, 7 days and in
+  total, with a bar per day. It needs "Count blocked requests" to be on.
+- **The blocked addresses** can be listed, with how often and when. This is off by default: the app
+  listens to the name lookups of your computer for it, so Linux asks for the administrator password
+  after each start of the app. The list stays on your computer and can be cleared at any time.
+
 ## 1.1.0 – 2026-12-24
 
 Version 1.0.0 could protect you less than it showed. Please [update](#after-the-update).

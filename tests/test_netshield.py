@@ -20,12 +20,12 @@ class FakeBackend:
         self.status = {"state": "connected"}
         self.settings = {"netShield": 2}
         self.netshield = {"available": False, "error": ""}
-        self.wanted = True
+        self.wanted, self.names = True, False
 
     def config_value(self, key):
-        return key == "netshieldStats" and self.wanted
+        return key == "netshieldStats" and self.wanted or key == "netshieldNames" and self.names
 
-    def update_netshield(self, **values):
+    def update_netshield(self, source="", **values):
         self.netshield.update(values)
 
 
@@ -83,6 +83,25 @@ class NetshieldTest(unittest.TestCase):
                     self.assertEqual((fetch.called, self.service._stats_failure), (number is None, ""))
         self.service._connector = None
         asyncio.run(self.service.refresh_netshield_stats())
+
+    def test_the_password_is_asked_for_once_and_only_while_netshield_filters(self):
+        start = self.service._blocked_names.start = mock.AsyncMock()
+        stop = self.service._blocked_names.stop = mock.AsyncMock()
+        b = self.backend
+        self.rounds(NUMBERS)
+        b.names = True
+        for status, settings in (({"state": "connecting"}, {"netShield": 2}), ({"state": "connected"}, {"netShield": 0}),
+                                 ({"state": "connected"}, {"netShield": 2, "customDns": {"enabled": True}})):
+            b.status, b.settings = status, settings
+            self.rounds(NUMBERS, NUMBERS)
+        start.assert_not_called()
+        b.settings = {"netShield": 2, "customDns": {"enabled": False}}
+        self.rounds(NUMBERS, NUMBERS, NUMBERS)
+        start.assert_awaited_once()
+        asyncio.run(self.service._watch_names(True))       # the user wants to be asked again
+        self.assertEqual((start.await_count, stop.await_count), (2, 0))
+        asyncio.run(self.service._watch_names(False))
+        self.assertEqual((start.await_count, stop.await_count), (2, 1))
 
     def test_library_is_found_where_python_has_it(self):
         with tempfile.TemporaryDirectory() as d:
