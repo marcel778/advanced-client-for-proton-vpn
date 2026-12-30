@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 – 2026-12-30
+
+- **The warning about traffic past the VPN stayed away** while a network card with a special character
+  in its name was up, such as a WireGuard tunnel or a bridge called "büro". The window then said
+  "Protected" even if the network led traffic past the VPN. After a dropped connection it could also
+  be wrong about whether the internet is blocked. Routing and Kill Switch themselves were not
+  affected, nor were computers whose network cards have plain names, as Linux gives them.
+- **The problem report** can now be made even if the name of a network card is not valid text.
+
 ## 1.3.0 – 2026-12-25
 
 There is no version 1.2.0.

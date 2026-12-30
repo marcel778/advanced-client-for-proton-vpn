@@ -220,6 +220,7 @@ class LogTest(unittest.TestCase):
 class SystemTest(unittest.TestCase):
     def test_how_programs_run(self):
         self.assertEqual(diagnostics._cmd("sh", "-c", 'echo "$LC_ALL ${PATH%%:*} $HOME"; echo bad >&2'), "C /usr/bin")
+        self.assertEqual(diagnostics._cmd("printf", r"b\374ro"), "b\ufffdro", "a card whose name is no text")
         self.assertEqual(diagnostics._cmd("no-such-program"), "")
         self.assertEqual(diagnostics._cmd("sleep", "5", timeout=0.05), "")
 

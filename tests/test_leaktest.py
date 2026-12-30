@@ -373,6 +373,16 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(routes.cards_of(ways["127.0.0.1"]), ["lo"])
         self.assertEqual(ASK_KERNEL([]), {})
 
+    def test_a_card_whose_name_is_no_text(self):
+        """Its name reads the same as in the kernel's files, so past_tunnel() finds it."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder, "ip")
+            program.write_bytes(b"#!/bin/sh\nprintf '[{\"dst\":\"8.0.0.0/7\",\"dev\":\"b\\374ro\"}]\\n'\n")
+            program.chmod(0o755)
+            run = routes.subprocess.run
+            with mock.patch.object(routes.subprocess, "run", lambda cmd, **kw: run((str(program), *cmd[1:]), **kw)):
+                self.assertEqual(routes._ip("route"), [{"dst": "8.0.0.0/7", "dev": "b\ufffdro"}])
+
     def test_the_cards_of_a_table(self):
         for answer, cards in (("[]", set()), ("", set()),         # the last one: there is no such table
                               ('[{"dst":"default","gateway":"10.0.0.1","dev":"tun1","flags":[]}]', {"tun1"}),
@@ -388,6 +398,9 @@ class RoutesTest(unittest.TestCase):
             self.assertEqual(routes._read(file), [], "no IPv6 in the kernel")
             file.write_text("one\ntwo\n")
             self.assertEqual(routes._read(file), ["one", "two"])
+            # the names of network cards may hold any character, and even bytes that are no text
+            file.write_bytes("büro 1\n".encode() + b"b\xfcro 2\nlast\n")
+            self.assertEqual(routes._read(file), ["büro 1", "b\ufffdro 2", "last"])
 
     def test_the_kernels_lists(self):
         lists = {"/proc/net/route": [

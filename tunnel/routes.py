@@ -78,7 +78,8 @@ def _sample(net) -> str:
 
 def _ip(*args, orders="") -> list:
     """What the program ip answers, a list for each of the orders."""
-    result = subprocess.run(("ip", "-j", *args), input=orders, capture_output=True, text=True, timeout=5,
+    result = subprocess.run(("ip", "-j", *args), input=orders, capture_output=True, timeout=5,
+                            encoding="utf-8", errors="replace",        # as in _read()
                             env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
     return [entry for line in result.stdout.splitlines() for entry in json.loads(line)]
 
@@ -146,8 +147,10 @@ def main_routes() -> list:
 
 
 def _read(path) -> list:
+    """The lines of a file of the kernel. The name of a network card in it may hold any character,
+    and even bytes that are no text."""
     try:
-        with open(path, encoding="ascii") as file:
+        with open(path, encoding="utf-8", errors="replace") as file:
             return file.read().splitlines()
     except OSError:
         return []          # no IPv6

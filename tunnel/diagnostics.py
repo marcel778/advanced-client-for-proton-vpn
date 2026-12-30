@@ -256,7 +256,7 @@ def log_for_sharing(backend, min_level=logging.INFO) -> str:
 # ---------- report ----------
 def _cmd(*args, timeout=4) -> str:
     try:
-        res = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+        res = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout,
                              env={"LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
         return res.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
